@@ -66,6 +66,17 @@ def _positive_id(value):
     return text
 
 
+def _published_age(value):
+    """Seconds since the signed ``published`` timestamp (negative when in the future)."""
+    from datetime import datetime, timezone
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError("Invalid published timestamp")
+    when = datetime.fromisoformat(value)
+    if when.tzinfo is None:
+        raise ValueError("Published timestamp lacks a timezone")
+    return (datetime.now(timezone.utc) - when).total_seconds()
+
+
 def _room_token(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", value):
         raise ValueError("Invalid room token")
@@ -98,6 +109,8 @@ def _ocs_data(payload):
 
 class NextcloudTalkAdapter(BasePlatformAdapter):
     REPLAY_TTL = 300
+    MAX_EVENT_AGE = 600
+    MAX_CLOCK_SKEW = 120
     EVENT_TTL = 3600
     CACHE_LIMIT = 4096
     MAX_INFLIGHT = 128
@@ -160,6 +173,12 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
             raise ValueError("Invalid event")
         if payload["type"] != "Create":
             return None
+        # The timestamp is inside the signed body, so a captured request cannot
+        # be replayed once the nonce and event caches have forgotten it.
+        if "published" in payload:
+            age = _published_age(payload["published"])
+            if age > NextcloudTalkAdapter.MAX_EVENT_AGE or age < -NextcloudTalkAdapter.MAX_CLOCK_SKEW:
+                return None
         actor, target, obj = (payload.get(k) for k in ("actor", "target", "object"))
         if not all(isinstance(v, dict) for v in (actor, target, obj)):
             raise ValueError("Invalid message shape")

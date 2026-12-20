@@ -340,6 +340,29 @@ class OfflineTests(unittest.IsolatedAsyncioTestCase):
             await self.post(adapter, payload(actor, mid=str(200 + index)), nonce=str(index) * 64)
             self.assertIsNotNone(_native_metadata(handoff.await_args.args[0]), actor)
 
+    async def test_stale_or_future_published_events_are_dropped(self):
+        from datetime import datetime, timedelta, timezone
+        adapter = self.make()
+        handoff = self.admit(adapter)
+        now = datetime.now(timezone.utc)
+        cases = [(now - timedelta(minutes=11), False), (now + timedelta(minutes=3), False),
+                 (now - timedelta(minutes=9), True), (now + timedelta(seconds=90), True)]
+        for index, (when, admitted) in enumerate(cases):
+            p = payload(mid=str(300 + index))
+            p["published"] = when.isoformat(timespec="seconds")
+            before = handoff.await_count
+            self.assertEqual((await self.post(adapter, p, nonce=str(index) * 64)).status, 200)
+            self.assertEqual(handoff.await_count - before, int(admitted), when)
+
+    async def test_malformed_published_is_rejected(self):
+        adapter = self.make()
+        handoff = self.admit(adapter)
+        for index, bad in enumerate(("yesterday", 12, [], "2026-13-40T00:00:00+00:00", "2026-01-01T00:00:00")):
+            p = payload(mid=str(400 + index))
+            p["published"] = bad
+            self.assertEqual((await self.post(adapter, p, nonce=str(index) * 64)).status, 400, bad)
+        handoff.assert_not_awaited()
+
     async def test_admission_false_allows_same_nonce_retry(self):
         adapter = self.make()
         handoff = self.admit(adapter, False)
