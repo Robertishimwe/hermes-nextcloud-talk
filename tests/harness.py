@@ -142,6 +142,8 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.share_status = 200
         self.share_body = ocs({"id": 77})
         self.share_raw = None
+        self.reactions = []
+        self.reaction_status = 201
 
     async def asyncTearDown(self):
         for adapter in self.adapters:
@@ -255,7 +257,18 @@ class Harness(unittest.IsolatedAsyncioTestCase):
                 return web.Response(status=self.share_status, body=self.share_raw)
             return web.json_response(self.share_body, status=self.share_status)
 
+        async def reaction(request):
+            body = await request.json()
+            nonce = request.headers["X-Nextcloud-Talk-Bot-Random"]
+            expected = hmac.new(SECRET.encode(), (nonce + body["reaction"]).encode(), hashlib.sha256).hexdigest()
+            self.assertEqual(request.headers["X-Nextcloud-Talk-Bot-Signature"], expected)
+            self.assertNotIn("Authorization", request.headers)
+            self.reactions.append((request.method, request.match_info["room"], request.match_info["mid"],
+                                   body["reaction"]))
+            return web.json_response(ocs({}), status=self.reaction_status if request.method == "POST" else 200)
+
         app = web.Application()
+        app.router.add_route("*", "/ocs/v2.php/apps/spreed/api/v1/bot/{room}/reaction/{mid}", reaction)
         app.router.add_get("/ocs/v2.php/apps/spreed/api/v1/chat/{room}/{mid}/context", context)
         app.router.add_route("SEARCH", "/remote.php/dav/", search)
         app.router.add_route("*", "/remote.php/dav/files/{user}/{path:.*}", dav)

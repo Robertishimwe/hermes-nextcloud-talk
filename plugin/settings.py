@@ -12,6 +12,7 @@ ENV_KEYS = {
     "ignore_bots": "NC_TALK_IGNORE_BOTS",
     "upload_folder": "NC_TALK_UPLOAD_FOLDER",
     "max_attachment_mb": "NC_TALK_MAX_ATTACHMENT_MB",
+    "reactions": "NC_TALK_REACTIONS",
 }
 
 
@@ -19,14 +20,14 @@ def setting(extra, key, default=""):
     return extra_or_secret(extra, key, ENV_KEYS.get(key, ""), default)
 
 
-def boolean(value):
+def boolean(value, name="ignore_bots"):
     if isinstance(value, bool):
         return value
     if isinstance(value, str) and value.lower() in {"true", "1", "yes", "on"}:
         return True
     if isinstance(value, str) and value.lower() in {"false", "0", "no", "off"}:
         return False
-    raise ValueError("ignore_bots must be a boolean")
+    raise ValueError(f"{name} must be a boolean")
 
 
 def environment_settings():

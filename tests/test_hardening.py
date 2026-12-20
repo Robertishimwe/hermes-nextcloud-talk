@@ -76,8 +76,10 @@ class OfflineTests(Harness):
     async def test_ignored_event_types_and_empty_text(self):
         adapter = self.make()
         handoff = self.admit(adapter)
-        for value in ({"type": "Join"}, {"type": "Leave"}, {"type": "Like"}, payload(text="  ")):
+        for value in ({"type": "Join"}, {"type": "Leave"}, {"type": "Undo"}, payload(text="  ")):
             self.assertEqual((await self.post(adapter, value)).status, 200)
+        # Reactions are handled now, so a reaction without actor or target is malformed.
+        self.assertEqual((await self.post(adapter, {"type": "Like"}, nonce="l" * 64)).status, 400)
         handoff.assert_not_awaited()
 
     async def test_duplicate_nonce_and_room_message_dedupe(self):

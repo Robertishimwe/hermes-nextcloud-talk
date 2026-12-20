@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import logging
+from collections import namedtuple
 import re
 import secrets
 import time
@@ -28,6 +29,7 @@ from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageTyp
 
 from .files import HelperFiles, file_parameters, parse_xml
 from .media import MediaSendMixin, build_media_event, render
+from .prompts import ReactionsMixin
 from .settings import boolean, setting
 
 logger = logging.getLogger(__name__)
@@ -119,7 +121,10 @@ def _ocs_data(payload):
     return data
 
 
-class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
+Inbound = namedtuple("Inbound", "kind room message_id text user_id name is_bot actor_id files emoji")
+
+
+class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
     REPLAY_TTL = 300
     MAX_EVENT_AGE = 600
     MAX_CLOCK_SKEW = 120
@@ -168,6 +173,7 @@ class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
         if self._api_user and self._api_pass:
             self._files = HelperFiles(self, self._api_user, self._api_pass, max_bytes=max_mb * 1024 * 1024,
                                       upload_folder=setting(extra, "upload_folder", "Talk/Hermes"))
+        self._init_reactions(boolean(setting(extra, "reactions", True), "reactions"))
         # Talk gives a webhook 5 s, so attachments are fetched after the 200.
         self._media_tasks = set()
         self._media_slots = asyncio.Semaphore(self.MEDIA_CONCURRENCY)
@@ -196,14 +202,16 @@ class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
 
     @staticmethod
     def _parse_message(raw_body):
+        """An ``Inbound`` for messages, file shares and added reactions; None for the rest."""
         payload = json.loads(raw_body)
         if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
             raise ValueError("Invalid event")
-        if payload["type"] not in {"Create", "Activity"}:
+        kind = payload["type"]
+        if kind not in {"Create", "Activity", "Like"}:
             return None
         # The timestamp is inside the signed body, so a captured request cannot
         # be replayed once the nonce and event caches have forgotten it.
-        if "published" in payload:
+        if payload.get("published") is not None:
             age = _published_age(payload["published"])
             if age > NextcloudTalkAdapter.MAX_EVENT_AGE or age < -NextcloudTalkAdapter.MAX_CLOCK_SKEW:
                 return None
@@ -223,6 +231,16 @@ class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
             raise ValueError("Invalid actor metadata")
         room = _room_token(target.get("id"))
         message_id = _positive_id(obj.get("id"))
+        is_bot = actor_id.startswith("bots/") or actor_type in {"Application", "Service"}
+        # Preserve guests/bots namespaces; only remove the leading users/ prefix.
+        user_id = actor_id.removeprefix("users/")
+        if not user_id:
+            raise ValueError("Empty user identity")
+        if kind == "Like":
+            emoji = payload.get("content")
+            if not isinstance(emoji, str) or not 0 < len(emoji) <= 32:
+                raise ValueError("Invalid reaction")
+            return Inbound(kind, room, message_id, "", user_id, actor_name, is_bot, actor_id, [], emoji)
         raw_content = obj.get("content")
         if not isinstance(raw_content, str):
             raise ValueError("Invalid message content")
@@ -230,19 +248,15 @@ class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
         if not isinstance(content, dict) or not isinstance(content.get("message"), str):
             raise ValueError("Invalid nested content")
         files = file_parameters(content.get("parameters"))
-        if payload["type"] == "Activity":
+        if kind == "Activity":
             # System messages: only file shares (unnamed before Talk 23) matter.
             if obj.get("name") not in {"file_shared", ""} or not files:
                 return None
         text = render(content["message"], content.get("parameters"))
         if not text and not files:
             return None
-        is_bot = actor_id.startswith("bots/") or actor_type in {"Application", "Service"}
-        # Preserve guests/bots namespaces; only remove the leading users/ prefix.
-        user_id = actor_id.removeprefix("users/")
-        if not user_id:
-            raise ValueError("Empty user identity")
-        return room, message_id, text, user_id, actor_name, is_bot, actor_id, files
+        return Inbound(kind, room, message_id, text, user_id, actor_name, is_bot, actor_id, files, None)
+
 
     async def _handle_webhook(self, request):
         # Reject duplicate security headers instead of selecting an arbitrary one.
@@ -270,7 +284,11 @@ class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
         if message is None:
             self._seen_nonces.put(nonce)
             return web.Response(status=200)
-        room, mid, text, uid, name, is_bot, actor_id, files = message
+        room, mid, text, uid, name, is_bot, actor_id, files = message[1:9]
+        if message.kind == "Like":
+            self._seen_nonces.put(nonce)
+            self._accept_reaction(room, mid, message.emoji, uid, name, actor_id)
+            return web.Response(status=200)
         key = (room, mid)  # caches belong to exactly one adapter/bot identity
         # The helper account posts our outbound files; answering them would loop.
         if (self._seen_events.get(key) or (is_bot and self._ignore_bots)
@@ -477,7 +495,7 @@ class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
                 return False
 
     async def _cleanup(self):
-        pending = [task for task in self._media_tasks if not task.done()]
+        pending = [task for task in (*self._media_tasks, *self._prompt_tasks) if not task.done()]
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)

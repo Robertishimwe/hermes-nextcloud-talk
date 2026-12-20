@@ -43,6 +43,9 @@ optional_env:
   - name: NC_TALK_MAX_ATTACHMENT_MB
     description: "Largest attachment in either direction, in MB (default: 25)"
     password: false
+  - name: NC_TALK_REACTIONS
+    description: "Working indicator and reaction answers (default: true)"
+    password: false
   - name: NC_TALK_HOME_ROOM
     description: Default room token for cron delivery
     password: false
