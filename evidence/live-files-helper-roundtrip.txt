@@ -1,0 +1,33 @@
+# B (partial): helper-account file path against cloud.ishimwe.rw, 2026-12-20T20:33:39Z
+# helper's private note-to-self room; upload deleted afterwards
+{
+ "upload_share_s": 0.897,
+ "share_id": "4",
+ "message": {
+  "id": 145,
+  "text": "live check",
+  "systemMessage": "",
+  "file_keys": [
+   "etag",
+   "height",
+   "hide-download",
+   "id",
+   "link",
+   "mimetype",
+   "name",
+   "path",
+   "permissions",
+   "preview-available",
+   "size",
+   "type",
+   "width"
+  ],
+  "path": "Talk/Hermes-livecheck/20261220-203328-c48e0b-livecheck.png",
+  "mimetype": "image/png"
+ },
+ "path_from_chat": "Talk/Hermes-livecheck/20261220-203328-c48e0b-livecheck.png",
+ "path_from_search": "Talk/Hermes-livecheck/20261220-203328-c48e0b-livecheck.png",
+ "download_s": 0.175,
+ "download_matches": true,
+ "folder_status_after_delete": 207
+}
