@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+- Fix: inbound messages were refused by Hermes 1.0 with `invalid_params (metadata)`. Events no longer
+  carry adapter metadata; the actor is in the source.
+- Photos, documents, videos and voice messages in both directions through a helper account. Webhooks
+  with attachments are acknowledged at once and the files fetched afterwards, because Talk waits only
+  5 seconds. New settings `NC_TALK_UPLOAD_FOLDER` and `NC_TALK_MAX_ATTACHMENT_MB`.
+- 👀 while the agent works, then ✅ or ❌.
+- Exec approvals, clarify choices and slash confirmations answered with reactions. New setting
+  `NC_TALK_REACTIONS`.
+- Mentions render as `@name` instead of `{mention-user1}`.
+- Webhooks signed more than 10 minutes ago, or more than 2 minutes in the future, are dropped
+  (Nextcloud 34+ sends the timestamp).
+- A webhook naming another server in `X-Nextcloud-Talk-Backend` is rejected.
+- The plugin refuses to start when helper credentials would go over plain HTTP.
+- Messages from the helper account are ignored, so the bot never answers its own uploads.
+- Tests: shared harness, 106 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
+
 ## 0.2.1
 
 - Accept the Hermes keyword-only `connect(*, is_reconnect=False)` lifecycle argument; retain idempotent connection behavior and clean reconnection after shutdown.

@@ -1,122 +1,135 @@
-# hermes-nctalk — plan (v0.3.0)
+# Plan for 0.3.0
 
-Own Python platform plugin for Hermes, forked from Cliff3c/hermes-nextcloud-talk 0.2.1 (MIT).
-Platform id stays `nextcloud_talk` so existing sessions, env vars and cron delivery keep working.
+Own fork of Cliff3c/hermes-nextcloud-talk 0.2.1 (MIT). The platform id stays `nextcloud_talk` and the
+environment variable names stay the same, so existing sessions, the home channel and scheduled-job
+delivery keep working after an upgrade.
 
-## Phase 1 — fix existing problems
-1. **Metadata refusal (upstream issue #1)**: never set `MessageEvent.metadata` (Hermes native admission
-   refuses it for non-WhatsApp platforms). Actor id already lives in `source.user_id`. Update test.
-2. **Replay window**: inbound replays are only blocked for 5 min (nonce) / 1 h (event id). The signed body
-   carries `published` (ISO-8601): reject events older than 10 min or >2 min in the future.
-3. **Backend pinning**: if `X-Nextcloud-Talk-Backend` is present, it must match `NC_TALK_BASE_URL`.
-4. **Transport safety**: refuse plain-HTTP `NC_TALK_BASE_URL` (except loopback) when helper-account
-   credentials are configured. The listener default stays `0.0.0.0`: in the target setup a reverse
-   proxy reaches the container over the internal Docker network, and the port is never published.
-5. **Self-loop**: messages from the helper account (`users/<helper>`) are ignored — required once the
-   helper posts files.
+## Work
 
-## Phase 2 — attachments (Telegram parity)
-Talk bots cannot read or upload files, so a dedicated **helper account** (room member, app password) does it.
-- **Inbound**: files/images/voice shared in Talk → rich-object `{file}` params parsed → downloaded via
-  room-scoped chat-context lookup (fallback: WebDAV SEARCH by file id) → cached with Hermes
-  `cache_media_bytes` → `media_urls`/`media_types` (PHOTO/VIDEO/AUDIO/VOICE/DOCUMENT), small text files
-  inlined. Captions kept; mentions rendered as `@name`.
-- **5-second webhook limit**: Talk aborts bot webhooks after 5 s, so media messages are acknowledged
-  immediately and downloaded/admitted in a bounded background task (max 32 pending, 4 concurrent).
-- **Outbound**: `send_image_file/send_document/send_voice/send_video/send_image(URL)/send_animation` →
-  WebDAV upload to `Talk/Hermes/` → share into room (shareType 10) with caption, replyTo,
-  `voice-message` type. Appears as posted by the helper account (Talk limitation). Upload failure →
-  Hermes' standard "couldn't deliver" notice; uncertain share → no blind retry.
-- Limits: `NC_TALK_MAX_ATTACHMENT_MB` (default 25), `NC_TALK_UPLOAD_FOLDER` (default `Talk/Hermes`).
+### 1. Fix what is broken or risky in 0.2.1
 
-## Phase 3 — "is it working?" feedback
-Talk bots have no typing-indicator API (typing is signaling-only, for logged-in clients), and bots
-cannot edit messages. Use the Hermes base reaction-ack hook with the bot reaction API:
-- 👀 on the user's message when processing starts → replaced with ✅ (done) or ❌ (failed).
-- Requires bot feature `response` (bot sends) — check with `occ talk:bot:list`.
-- Optional: Hermes tool-progress messages (`display.tool_progress`) for long tasks.
+1. Hermes 1.0 refuses adapter metadata on every platform except WhatsApp, so 0.2.1 gets every message
+   refused with `invalid_params (metadata)` (upstream issue #1). Stop sending it; the actor is already
+   in `source.user_id`.
+2. Replays are only blocked while the nonce cache (5 min) and event cache (1 h) remember a request.
+   Nextcloud 34+ signs a `published` timestamp, so drop events older than 10 minutes or more than
+   2 minutes ahead.
+3. If `X-Nextcloud-Talk-Backend` is present it has to name the configured server.
+4. Refuse to start when the helper password would travel over plain HTTP (loopback excepted). The
+   listener keeps binding `0.0.0.0`: a reverse proxy reaches it over the internal Docker network and
+   the port is not published.
+5. Ignore messages from the helper account. Once it posts files, Talk sends them back as webhooks.
 
-## Phase 3b — approvals and choices from Talk
-Talk bots cannot show buttons, but they can receive reaction webhooks (bot feature `reaction`, Talk 21+).
-- **Exec approvals** (`_send_exec_approval_prompt`): post the card with command + reason and the options
-  as emoji: 👍 once · 🔁 this session · ♾️ always · 👎 deny. The bot pre-adds the four reactions so the
-  user just taps one. A reaction webhook on that message → `approval.gate.resolve_gateway_approval_card`
-  with the card's `request_id` and the reacting actor (Hermes' own `may_answer` authorization check:
-  only allowed users can approve; deny-only and expiry rules are enforced by Hermes).
-- **Clarify questions** (`send_clarify`): numbered choices with 1️⃣…🔟 reactions → `resolve_gateway_clarify`;
-  free-text reply still works.
-- **Slash confirmations** (`send_slash_confirm`, e.g. `/reload mcp`): 👍 once · ♾️ always · 👎 cancel.
-- **Fallback**: typed `/approve`, `/approve session`, `/approve always`, `/deny` always work (also when the
-  bot lacks the reaction feature). Card state tracked in a bounded TTL map (message id → request);
-  a card answers only its own request, once; afterwards the bot posts the outcome.
+### 2. Attachments, the way the Telegram adapter does them
 
-## Phase 4 — tests
-- Offline suite (existing 44 + new): file param validation, rendering, background admission, size
-  limits, path traversal, helper self-loop, replay age, backend header, upload/share/rollback,
-  voice metadata, reactions, fallbacks. Loopback-only fake Nextcloud.
-- Live checklist on cloud.ishimwe.rw in a dedicated test room before switching production.
+Talk bots can't read or post files. A normal Nextcloud user that is a member of the room (the helper,
+with an app password) does the file work.
 
-## Phase 5 — deployment
-Backup `/opt/data/plugins/nextcloud-talk` → install new version → restart gateway in an agreed window →
-live checklist → rollback = restore backup + restart.
+- Inbound. File shares arrive as `file_shared` system messages (`Activity`), with any caption as the
+  message text and the file only in `parameters`. Talk waits 5 seconds for a webhook, so the plugin
+  answers 200 at once and downloads in a bounded background task (32 pending, 4 at a time). The path
+  comes from the message as the helper sees it (`chat/{token}/{id}/context`), with a WebDAV search by
+  file id as the fallback. Files are cached with Hermes' `cache_media_bytes` and become one event:
+  PHOTO, VIDEO, AUDIO, VOICE (Talk recordings) or DOCUMENT. Text files up to 100 KB are inlined.
+  Mentions render as `@name`.
+- Outbound. `send_image_file`, `send_document`, `send_voice`, `send_video`, `send_image` (URL) and
+  `send_animation` upload to `Talk/Hermes/` and share into the room with caption, reply and the
+  `voice-message` type. They show up as posted by the helper. A refused share deletes the upload. An
+  unconfirmed one is left alone and not retried. Without a helper the standard notice goes out.
+- Settings `NC_TALK_MAX_ATTACHMENT_MB` (25) and `NC_TALK_UPLOAD_FOLDER` (`Talk/Hermes`).
 
-## Definition of done (v0.3.0)
-A box is checked only with proof saved under `evidence/`: command output, a log line or a Talk screenshot.
+### 3. Showing that the agent is working
 
-### A. Existing bugs and security
-- [ ] A1 A plain text message is admitted on Hermes v1.0.8 (no `invalid_params (metadata)` in gateway.log).
-- [ ] A2 A validly signed replay with `published` older than 10 min returns 200 and is not admitted; future >2 min likewise.
-- [ ] A3 A request whose `X-Nextcloud-Talk-Backend` differs from `NC_TALK_BASE_URL` is rejected (401).
-- [ ] A4 Startup fails with a clear error for `http://` base URL + helper credentials (loopback excepted).
-- [ ] A5 Messages from the helper account never reach the agent (no reply loop), proven live.
-- [ ] A6 No secret, signature, password or message body appears in logs at INFO+ (grep of a live log).
+Bots have no typing indicator and can't edit messages, but they can react. 👀 goes on the user's
+message when processing starts and is swapped for ✅ or ❌, or removed on /stop. This needs only the
+`response` bot feature.
 
-### B. Attachments (Telegram parity)
-- [ ] B1 Inbound image → agent describes it correctly (live).
-- [ ] B2 Inbound PDF and a .txt → agent reads contents (txt inlined, pdf via path) (live).
-- [ ] B3 Inbound Talk voice message → transcribed and answered (live).
-- [ ] B4 Inbound video and caption → caption kept, video path delivered (live).
-- [ ] B5 Attachment over the size limit → user sees a clear note, nothing downloaded.
-- [ ] B6 Outbound image, document, voice note and video appear natively in Talk with caption (live).
-- [ ] B7 Outbound failure → user sees the "couldn't deliver" notice; uncertain share is not re-posted.
-- [ ] B8 Path traversal / foreign-room file ids cannot fetch files outside the message's room (tests).
+### 4. Approvals and choices by reaction
+
+With the bot `reaction` feature (Talk 21+) the plugin receives the reactions people add.
+
+- Exec approvals: the card lists 👍 once, 🔁 session, ♾️ always, 👎 deny and the bot adds those
+  reactions. A tap goes to `approval.gate.resolve_gateway_approval_card` with the card's request id and
+  the person who reacted, after the gateway allowlist and Hermes' approver rules agree.
+- Clarify questions with up to 10 choices: 1️⃣ to 🔟. A typed answer still works.
+- Slash confirmations: 👍 once, ♾️ always, 👎 cancel.
+- Typed `/approve`, `/approve session`, `/approve always` and `/deny` keep working, also without the
+  reaction feature. A card answers its own request once, then says what happened.
+
+### 5. Tests
+
+Offline suite against a fake Nextcloud on loopback; any other network access fails the test. Then a
+live run on the real server in a separate test conversation.
+
+### 6. Deployment
+
+Back up the installed plugin, install the new one, restart the gateway at an agreed time, run the live
+checks. Rollback is restoring the backup and restarting.
+
+## Definition of done
+
+A box is checked only with proof saved under `evidence/`: command output, a log line or a Talk
+screenshot. "offline" means proven by the test suite; the live part is still open.
+
+### A. Bugs and security
+- [ ] A1 A plain text message is admitted on Hermes 1.0.8, no `invalid_params (metadata)` in the log. (offline)
+- [ ] A2 A signed webhook with `published` older than 10 min, or more than 2 min ahead, gets 200 and is not admitted. (offline)
+- [ ] A3 A webhook whose `X-Nextcloud-Talk-Backend` names another server gets 401. (offline; live address checked: matches)
+- [ ] A4 Startup fails with a clear error for an `http://` base URL with helper credentials, loopback excepted. (offline)
+- [ ] A5 Messages from the helper account never reach the agent. (offline)
+- [ ] A6 No secret, signature, password or message text in logs at INFO and above, checked on a live log. (offline)
+
+### B. Attachments
+- [ ] B1 An image sent in Talk is described correctly by the agent.
+- [ ] B2 A PDF and a .txt are read: the text inlined, the PDF through its path.
+- [ ] B3 A Talk voice message is transcribed and answered.
+- [ ] B4 A video with a caption: caption kept, video path delivered.
+- [ ] B5 A file over the limit gives a clear note and is not downloaded. (offline)
+- [ ] B6 An image, document, voice note and video from the agent appear natively in Talk with caption. (helper path checked live)
+- [ ] B7 A failed upload shows the "couldn't deliver" notice; an unconfirmed share is not posted again. (offline)
+- [ ] B8 Path traversal and file ids from other rooms can't fetch anything. (offline)
 
 ### C. Working indicator
-- [ ] C1 👀 appears on the user's message within 2 s of sending (live, 10 tries, all pass).
-- [ ] C2 👀 is replaced by ✅ on success and ❌ on failure; cancelled (/stop) leaves no stale 👀.
+- [ ] C1 👀 appears within 2 s of sending, 10 out of 10 times.
+- [ ] C2 👀 becomes ✅ on success and ❌ on failure; /stop leaves no 👀. (offline)
 
 ### D. Approvals and choices
-- [ ] D1 Dangerous command → card with command, reason and 👍 🔁 ♾️ 👎 pre-added (live).
-- [ ] D2 Each reaction resolves the matching choice exactly once; the command runs / is denied accordingly (live).
-- [ ] D3 A reaction from an unauthorized user resolves nothing (test + live with a second account).
-- [ ] D4 A reaction on an expired or already-answered card resolves nothing.
-- [ ] D5 Clarify with choices works by number reaction and by typed text; /reload mcp confirm works.
-- [ ] D6 Typed /approve, /approve session, /approve always, /deny still work.
+- [ ] D1 A dangerous command posts a card with the command, the reason and 👍 🔁 ♾️ 👎 already added.
+- [ ] D2 Each reaction resolves its choice exactly once and the command runs or is denied. (offline)
+- [ ] D3 A reaction from someone not allowed resolves nothing, also tried live with a second account. (offline)
+- [ ] D4 A reaction on an expired or answered card resolves nothing. (offline)
+- [ ] D5 Clarify works by number reaction and by typed text; the /reload mcp confirmation works. (offline)
+- [ ] D6 Typed /approve, /approve session, /approve always and /deny still work.
 
-### E. Benchmarks (measured, scripts in `bench/`, results in `evidence/bench.json`)
-- [ ] E1 Webhook ack latency (text and media): p50 < 20 ms, p99 < 100 ms over 2 000 signed requests,
-      50 concurrent, on this host. Hard ceiling: never close to Talk's 5 s timeout.
-- [ ] E2 Signature + replay rejection throughput ≥ 2 000 req/s (cheap rejection under flood).
-- [ ] E3 Memory stays bounded: RSS growth < 20 MB after 50 000 unique requests (caches capped).
-- [ ] E4 25 MB attachment downloaded and admitted in < 10 s against the real server.
-- [ ] E5 Time to first 👀 live: p95 < 2 s over 10 messages.
-- [ ] E6 No regression vs baseline 0.2.1 on E1/E2 (same script run on both).
+### E. Benchmarks (`bench/`, results in `evidence/bench.json`)
+- [ ] E1 Ack latency for text and attachment webhooks: p50 < 20 ms and p99 < 100 ms with 2000 signed
+      requests, 50 at a time. Measured p50 23 ms (0.2.1: 22.6 ms), p99 39 ms. Serial p50 0.55 ms. The
+      p50 target mostly measures queueing in a one-process bench; see the note below.
+- [x] E2 Forged-signature rejection at 2000 req/s or more. Measured 2607 req/s.
+- [x] E3 RSS grows less than 20 MB over 50 000 unique requests. Measured 7.2 MB; caches stop at 4096.
+- [ ] E4 A 25 MB attachment is downloaded and admitted in under 10 s from the real server.
+- [ ] E5 First 👀 shows up live within 2 s for 95% of 10 messages.
+- [x] E6 No regression against 0.2.1 on E1 and E2 beyond run-to-run noise (3%). Medians of 6 runs:
+      -1% throughput, +2% p50, +1% rejection rate.
+
+Note on E1: with 50 requests in flight and about 0.5 ms of work each, a request waits for the 49
+ahead of it, so p50 lands near 23 ms for both versions. Proposed replacement: serial p50 under 2 ms
+and p99 under 100 ms at 50 concurrent. Not changed until agreed.
 
 ### F. Code quality
-- [ ] F1 Full offline suite green on Hermes v1.0.8; line coverage ≥ 90 % for adapter.py and files.py.
-- [ ] F2 Every new behaviour has a test that failed before the change (TDD).
+- [x] F1 Offline suite green on Hermes 1.0.8, branch coverage 90% or more per module. Measured 94% overall, lowest module 91%.
+- [ ] F2 Every new behaviour has a test that failed before the change.
 - [ ] F3 Full code review done; every finding fixed or declined with a written reason.
-- [ ] F4 No file > 600 lines; adapter split by concern (transport, files, reactions/approvals).
-- [ ] F5 README and CHANGES rewritten in plain language; setup steps verified by following them.
+- [x] F4 No file over 600 lines; transport, protocol, files, media and reactions in separate modules.
+- [ ] F5 README and CHANGES in plain language; setup steps verified by following them.
 
 ### G. Deployment
-- [ ] G1 Backup of current plugin exists and rollback tested once (restore + restart + message works).
-- [ ] G2 New plugin live in the test room, full A–E live checks pass, then switched for 5vf2wp3u.
-- [ ] G3 24 h with no adapter errors in gateway.log after switch.
-- [ ] G4 Skill `nextcloud-talk-plugin` written with the pitfalls learned.
+- [ ] G1 Backup of the installed plugin exists and a rollback was rehearsed once.
+- [ ] G2 Live checks in a test conversation pass before the main conversation relies on it.
+- [ ] G3 24 h without adapter errors in the gateway log after the switch.
 
-## Prerequisites (user)
-- Create helper account (e.g. `hermes-files`), app password, add it to the Talk rooms.
-- Set `NC_TALK_API_USER` / `NC_TALK_API_PASSWORD` in the Hermes env (not via chat).
-- Confirm the bot has webhook + response + reaction features (flags 1+2+8 = 11); enable with
-  `occ talk:bot:state <bot-id> 1 -f webhook -f response -f reaction` if needed.
+## Needed from the server owner
+- Helper account with an app password, member of each conversation. Done.
+- Bot features webhook, response and reaction:
+  `occ talk:bot:state <bot-id> 1 -f webhook -f response -f reaction`.
+- A test conversation with the bot and the helper in it.

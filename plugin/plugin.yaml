@@ -1,9 +1,9 @@
 name: nextcloud-talk
 label: Nextcloud Talk
 kind: platform
-version: "0.2.1"
-description: Nextcloud Talk signed text webhook bot adapter for Hermes Agent
-author: community
+version: "0.3.0"
+description: Nextcloud Talk for Hermes Agent with attachments, reaction approvals and a working indicator
+author: Robert Ishimwe
 provides_tools: []
 provides_hooks: []
 provides_middleware: []

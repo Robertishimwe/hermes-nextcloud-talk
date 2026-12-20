@@ -1,4 +1,4 @@
-"""Nextcloud Talk text bot transport, with bounded authenticated admission.
+"""Nextcloud Talk bot transport, with bounded authenticated admission.
 
 Inbound HMAC covers random + raw body. Outbound HMAC covers random + text.
 Dedupe acknowledges gateway admission, NOT completion of the agent's reply.

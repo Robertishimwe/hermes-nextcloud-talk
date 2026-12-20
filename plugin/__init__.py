@@ -1,4 +1,4 @@
-"""Nextcloud Talk platform plugin, version 0.2.1."""
+"""Nextcloud Talk platform plugin, version 0.3.0."""
 from .settings import environment_settings, get_scoped_secret, setting
 
 
