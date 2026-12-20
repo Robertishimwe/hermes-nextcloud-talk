@@ -397,6 +397,38 @@ class OfflineTests(unittest.IsolatedAsyncioTestCase):
         await self.post(adapter, payload("users/hermes-files-2", mid="601"), nonce="e" * 64)
         self.assertEqual(handoff.await_count, 1)
 
+    async def test_logs_never_contain_secrets_or_message_bodies(self):
+        import logging
+        records = []
+        handler = logging.Handler(logging.INFO)
+        handler.emit = lambda record: records.append(record.getMessage() + repr(record.args) + str(record.exc_info))
+        root = logging.getLogger()
+        root.addHandler(handler)
+        try:
+            body = "very private message body"
+            adapter = await self.connected(api_user="helper", api_password="helper-app-password")
+            self.admit(adapter, accepted=False)
+            await self.post(adapter, payload(text=body))
+            await self.post(adapter, payload(text=body), signature="0" * 64)
+            adapter.handle_message = AsyncMock(side_effect=RuntimeError(body))
+            await self.post(adapter, payload(text=body, mid="700"), nonce="f" * 64)
+            self.lookup_status = 401
+            adapter._room_type_cache.entries.clear()
+            await adapter._get_room_type("other-room")
+            for status in (500, 404):
+                self.response_status = status
+                await adapter.send("test-room", body)
+            self.response_status, self.response_raw = 201, b"not json " + body.encode()
+            await adapter.send("test-room", body)
+            bad = self.make(base_url="http://cloud.example.com", api_user="helper", api_password="helper-app-password")
+            await bad.connect()
+        finally:
+            root.removeHandler(handler)
+        self.assertTrue(records)
+        text = "\n".join(records)
+        for secret in (SECRET, "helper-app-password", body, NONCE, "f" * 64):
+            self.assertNotIn(secret, text)
+
     async def test_admission_false_allows_same_nonce_retry(self):
         adapter = self.make()
         handoff = self.admit(adapter, False)
@@ -909,4 +941,7 @@ if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)
     finally:
+        # The status writer thread can still be writing into the sandbox.
+        from gateway.status import flush_runtime_status
+        flush_runtime_status(timeout=5)
         SANDBOX.cleanup()
