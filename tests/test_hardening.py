@@ -379,6 +379,16 @@ class OfflineTests(unittest.IsolatedAsyncioTestCase):
         req.headers.add("X-Nextcloud-Talk-Backend", "https://cloud.example.com/")
         self.assertEqual((await adapter._handle_webhook(req)).status, 401)
 
+    async def test_plain_http_with_account_credentials_refuses_to_connect(self):
+        adapter = self.make(base_url="http://cloud.example.com", api_user="helper", api_password="pw")
+        self.assertFalse(await adapter.connect())
+        for url in ("https://cloud.example.com", "http://127.0.0.1:1", "http://localhost:1"):
+            adapter = self.make(base_url=url, api_user="helper", api_password="pw")
+            self.assertTrue(await adapter.connect(), url)
+            await adapter.disconnect()
+        adapter = self.make(base_url="http://cloud.example.com")
+        self.assertTrue(await adapter.connect())
+
     async def test_admission_false_allows_same_nonce_retry(self):
         adapter = self.make()
         handoff = self.admit(adapter, False)

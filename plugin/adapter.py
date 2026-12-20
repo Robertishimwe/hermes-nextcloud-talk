@@ -389,6 +389,10 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
                          and (parsed.port is None or 1 <= parsed.port <= 65535))
             except ValueError:
                 valid = False
+            if (valid and parsed.scheme == "http" and self._api_user
+                    and parsed.hostname not in {"127.0.0.1", "::1", "localhost"}):
+                logger.error("[nextcloud-talk] Refusing to send account credentials over plain HTTP")
+                return False
             if (not valid
                     or parsed.username or parsed.password or parsed.query or parsed.fragment
                     or not self._secret or not self._path.startswith("/")
