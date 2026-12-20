@@ -8,7 +8,7 @@ import re
 
 from gateway.platforms.base import MessageEvent, MessageType, SendResult
 
-from .files import TooLarge, TransferError, safe_filename
+from .files import TooLarge, TransferError, Unconfirmed, safe_filename
 from .protocol import positive_id, room_token
 
 logger = logging.getLogger(__name__)
@@ -108,9 +108,10 @@ class MediaSendMixin:
             share_id = await self._files.upload_and_share(room, path, name=name, caption=caption,
                                                           reply_to=reply, voice=voice)
         except (TransferError, OSError) as exc:
-            unconfirmed = "unconfirmed" in str(exc)
-            logger.warning("[nextcloud-talk] %s upload failed: %s", kind, exc if isinstance(exc, TransferError) else "unreadable")
-            return self._failure(f"Nextcloud Talk {kind} upload failed", "unknown" if unconfirmed else "not_sent")
+            logger.warning("[nextcloud-talk] %s upload failed: %s", kind,
+                           exc if isinstance(exc, TransferError) else "file unreadable")
+            state = "unknown" if isinstance(exc, Unconfirmed) else "not_sent"
+            return self._failure(f"Nextcloud Talk {kind} upload failed", state)
         return SendResult(success=True, message_id=None,
                           raw_response={"delivery_state": "confirmed", "share_id": share_id})
 

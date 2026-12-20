@@ -32,6 +32,10 @@ class TooLarge(TransferError):
     pass
 
 
+class Unconfirmed(TransferError):
+    """The request may have taken effect; never retry or undo it blindly."""
+
+
 def safe_filename(name, default="file"):
     base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
     base = _UNSAFE_NAME.sub("_", base).strip(" .")
@@ -244,14 +248,14 @@ class HelperFiles:
                 status = response.status
                 payload = await self._adapter._read_json(response) if status == 200 else None
         except _NETWORK_ERRORS as exc:
-            raise TransferError("share unconfirmed") from exc  # it may exist: keep the file
+            raise Unconfirmed("share unconfirmed") from exc  # it may exist: keep the file
         except (ValueError, UnicodeError, RecursionError) as exc:
-            raise TransferError("share unconfirmed") from exc
+            raise Unconfirmed("share unconfirmed") from exc
         if status != 200:
             await self._delete(rel)
             raise TransferError(f"share HTTP {status}")
         try:
             share_id = ocs_data(payload).get("id")
         except ValueError as exc:
-            raise TransferError("share unconfirmed") from exc
+            raise Unconfirmed("share unconfirmed") from exc
         return str(share_id) if share_id is not None else None
