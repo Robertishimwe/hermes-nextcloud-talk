@@ -13,7 +13,11 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from gateway.platforms.helpers import _sender_may_use_bot
+try:
+    from gateway.platforms.helpers import _sender_may_use_bot
+except ImportError:  # private Hermes helper; if it moves, nobody may answer by reaction
+    async def _sender_may_use_bot(adapter, source):
+        return False
 
 from .protocol import positive_id, room_token
 
@@ -104,7 +108,11 @@ class ReactionsMixin:
         return result
 
     async def _send_exec_approval_prompt(self, prompt):
-        from gateway.platforms.base_exec_approval import approval_timeout_seconds
+        try:
+            from gateway.platforms.base_exec_approval import approval_timeout_seconds
+            timeout = approval_timeout_seconds()
+        except ImportError:
+            timeout = 300
         choices = [c for c in prompt.choices if c in APPROVAL_EMOJI]
         legend = "\n".join(f"{APPROVAL_EMOJI[c]} {APPROVAL_LEGEND[c]}" for c in choices)
         typed = ("\n\nOr type /approve, /approve session, /approve always or /deny."
@@ -112,7 +120,7 @@ class ReactionsMixin:
         text = f"{prompt.text}\n\nReact to answer:\n{legend}{typed}"
         return await self._send_card("approval", prompt.chat_id, text, prompt.session_key, prompt.request_id or "",
                                      {APPROVAL_EMOJI[c]: c for c in choices}, prompt.metadata,
-                                     ttl=approval_timeout_seconds() + 60)
+                                     ttl=timeout + 60)
 
     async def send_clarify(self, chat_id, question, choices, clarify_id, session_key, metadata=None):
         if not choices or len(choices) > len(KEYCAPS) or not self._reactions_on:
@@ -187,8 +195,7 @@ class ReactionsMixin:
             verdict = "denied" if choice == "deny" else f"approved ({APPROVAL_LEGEND[choice]})"
             await self._finish(prompt, f"{APPROVAL_EMOJI[choice]} {verdict} by {name}")
         else:
-            from agent.i18n import t
-            await self._finish(prompt, t("platform.shared.approval_expired"))
+            await self._finish(prompt, "\u231b Approval expired, the command was not run. Ask me again if you still want it.")
 
     async def _answer_clarify(self, prompt, choice, user_id, name):
         from approval.clarify_gateway import resolve_gateway_clarify
