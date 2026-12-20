@@ -6,12 +6,11 @@ Dedupe acknowledges gateway admission, NOT completion of the agent's reply.
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 import hashlib
 import hmac
 import json
 import logging
-from collections import namedtuple
 import re
 import secrets
 import time
@@ -27,9 +26,10 @@ except ImportError:  # aiohttp 3.9-era compatibility
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 
-from .files import HelperFiles, file_parameters, parse_xml
+from .files import HelperFiles, file_parameters
 from .media import MediaSendMixin, build_media_event, render
 from .prompts import ReactionsMixin
+from .protocol import ocs_data, origin, parse_xml, positive_id, published_age, room_token
 from .settings import boolean, setting
 
 logger = logging.getLogger(__name__)
@@ -59,66 +59,6 @@ class _TTLCache:
         self.entries[key] = (value, time.monotonic() + self.ttl)
         while len(self.entries) > self.limit:
             self.entries.popitem(last=False)
-
-
-def _positive_id(value):
-    if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise ValueError("Invalid message id")
-    text = str(value)
-    if not re.fullmatch(r"[0-9]{1,32}", text) or int(text) <= 0:
-        raise ValueError("Invalid message id")
-    return text
-
-
-def _published_age(value):
-    """Seconds since the signed ``published`` timestamp (negative when in the future)."""
-    from datetime import datetime, timezone
-    if not isinstance(value, str) or len(value) > 64:
-        raise ValueError("Invalid published timestamp")
-    when = datetime.fromisoformat(value)
-    if when.tzinfo is None:
-        raise ValueError("Published timestamp lacks a timezone")
-    return (datetime.now(timezone.utc) - when).total_seconds()
-
-
-def _origin(url):
-    parts = urlsplit(url.strip())
-    port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
-    return parts.scheme.lower(), (parts.hostname or "").lower(), port, parts.path.rstrip("/")
-
-
-def _room_token(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", value):
-        raise ValueError("Invalid room token")
-    return value
-
-
-def _ocs_envelope(payload):
-    """The ``data`` of an OCS v1/v2 success envelope, whatever its type.
-    Success is the OCS status code, never HTTP success alone."""
-    if not isinstance(payload, dict) or not isinstance(payload.get("ocs"), dict):
-        raise ValueError("Invalid OCS envelope")
-    ocs = payload["ocs"]
-    meta = ocs.get("meta")
-    if not isinstance(meta, dict):
-        raise ValueError("Missing OCS metadata")
-    code = meta.get("statuscode")
-    if type(code) not in (int, str) or str(code) not in {"100", "200", "201"} or meta.get("status") != "ok":
-        raise ValueError("OCS did not acknowledge success")
-    if "data" not in ocs:
-        raise ValueError("Missing OCS data")
-    return ocs["data"]
-
-
-def _ocs_data(payload):
-    """Dict data of an OCS success envelope (JSON or XML). NC 32+ may send an
-    empty ``data`` with no message id: success without an id."""
-    data = _ocs_envelope(payload)
-    if data is None or data == []:
-        return {}
-    if not isinstance(data, dict):
-        raise ValueError("Invalid OCS data")
-    return data
 
 
 Inbound = namedtuple("Inbound", "kind room message_id text user_id name is_bot actor_id files emoji")
@@ -212,7 +152,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         # The timestamp is inside the signed body, so a captured request cannot
         # be replayed once the nonce and event caches have forgotten it.
         if payload.get("published") is not None:
-            age = _published_age(payload["published"])
+            age = published_age(payload["published"])
             if age > NextcloudTalkAdapter.MAX_EVENT_AGE or age < -NextcloudTalkAdapter.MAX_CLOCK_SKEW:
                 return None
         actor, target, obj = (payload.get(k) for k in ("actor", "target", "object"))
@@ -229,8 +169,8 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         actor_type = actor.get("type", "Person")
         if not isinstance(actor_name, str) or not isinstance(actor_type, str):
             raise ValueError("Invalid actor metadata")
-        room = _room_token(target.get("id"))
-        message_id = _positive_id(obj.get("id"))
+        room = room_token(target.get("id"))
+        message_id = positive_id(obj.get("id"))
         is_bot = actor_id.startswith("bots/") or actor_type in {"Application", "Service"}
         # Preserve guests/bots namespaces; only remove the leading users/ prefix.
         user_id = actor_id.removeprefix("users/")
@@ -265,7 +205,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
                 return web.Response(status=401)
         backends = request.headers.getall("X-Nextcloud-Talk-Backend", [])
         try:
-            if len(backends) > 1 or (backends and _origin(backends[0]) != _origin(self._base_url)):
+            if len(backends) > 1 or (backends and origin(backends[0]) != origin(self._base_url)):
                 return web.Response(status=401)
         except ValueError:
             return web.Response(status=401)
@@ -405,7 +345,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         return json.loads(data)
 
     async def _get_room_type(self, room):
-        room = _room_token(room)
+        room = room_token(room)
         cached = self._room_type_cache.get(room)
         if cached is not None:
             return cached
@@ -427,7 +367,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
                         timeout=self._lookup_timeout, allow_redirects=False) as response:
                     if response.status != 200:
                         raise ValueError("Room lookup refused")
-                    room_type = _ocs_data(await self._read_json(response)).get("type")
+                    room_type = ocs_data(await self._read_json(response)).get("type")
                     if type(room_type) is not int or room_type not in {1, 2, 3, 4, 5, 6}:
                         raise ValueError("Invalid room type")
                 self._room_type_cache.put(room, room_type)
@@ -533,12 +473,12 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         if not self._session or self._session.closed:
             return self._failure("Nextcloud Talk adapter is disconnected", "not_sent")
         try:
-            room = _room_token(chat_id)
+            room = room_token(chat_id)
             if not isinstance(content, str) or not content.strip() or len(content) > 32000:
                 raise ValueError("Invalid message text")
             body = {"message": content}
             if reply_to is not None:
-                body["replyTo"] = _positive_id(reply_to)
+                body["replyTo"] = positive_id(reply_to)
             nonce = self._make_random()
             signature = self._sign_outbound(nonce, content)
         except (ValueError, UnicodeError):
@@ -554,10 +494,10 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
                     return self._failure(f"Nextcloud Talk HTTP {response.status}", state, response.status)
                 try:
                     payload = await self._read_json(response)
-                    ocs_d = _ocs_data(payload)
+                    ocs_d = ocs_data(payload)
                     # An explicit empty acknowledgement has no ID. Never invent
                     # one, nor accept malformed nonempty data as an empty ack.
-                    message_id = _positive_id(ocs_d.get("id")) if ocs_d else None
+                    message_id = positive_id(ocs_d.get("id")) if ocs_d else None
                 except (ValueError, UnicodeError, RecursionError):
                     return self._failure("Nextcloud Talk delivery unconfirmed: invalid OCS acknowledgement",
                                          status=response.status)

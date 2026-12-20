@@ -7,8 +7,8 @@ import asyncio
 import hashlib
 import hmac
 import importlib.util
-import inspect
-import io
+import inspect  # noqa: F401  (re-exported to the test modules)
+import io  # noqa: F401  (re-exported to the test modules)
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ import socket
 import sys
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, patch  # noqa: F401  (re-exported to the test modules)
 
 # Isolation is installed BEFORE importing Hermes (which can read configuration).
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,12 +62,12 @@ socket.socket.connect_ex = local_connect_ex
 socket.getaddrinfo = local_resolve
 socket.socket.bind = local_bind
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, web  # noqa: F401  (re-exported to the test modules)
 from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict
 from gateway.config import PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, MessageType
-from agent import secret_scope
+from gateway.platforms.base import BasePlatformAdapter, MessageType  # noqa: F401  (re-exported to the test modules)
+from agent import secret_scope  # noqa: F401  (re-exported to the test modules)
 
 spec = importlib.util.spec_from_file_location("nc_hardening", ROOT / "plugin" / "__init__.py",
                                             submodule_search_locations=[str(ROOT / "plugin")])

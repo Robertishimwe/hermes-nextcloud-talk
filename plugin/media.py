@@ -9,6 +9,7 @@ import re
 from gateway.platforms.base import MessageEvent, MessageType, SendResult
 
 from .files import TooLarge, TransferError, safe_filename
+from .protocol import positive_id, room_token
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +98,9 @@ class MediaSendMixin:
     room, the base class posts its standard "couldn't deliver" notice."""
 
     async def _share_file(self, chat_id, path, kind, *, caption=None, reply_to=None, name=None, voice=False):
-        from .adapter import _positive_id, _room_token
         try:
-            room = _room_token(chat_id)
-            reply = _positive_id(reply_to) if reply_to is not None else None
+            room = room_token(chat_id)
+            reply = positive_id(reply_to) if reply_to is not None else None
         except ValueError:
             return self._failure("Invalid Nextcloud Talk media target", "not_sent")
         caption = caption.strip() if isinstance(caption, str) and caption.strip() else None

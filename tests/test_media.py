@@ -289,6 +289,30 @@ class MediaTests(Harness):
         await self.post(adapter, p)
         self.assertEqual(handoff.await_args.args[0].text, "hi @Ada Lovelace and @Everyone")
 
+    async def test_download_and_lookup_failures_become_notes(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        # The chat context points at a file the server then refuses to serve.
+        self.context[("test-room", "900")] = [{"id": 900, "messageParameters": {
+            "file": dict(file_param(), path="Talk/gone.png")}}]
+        await self.deliver(adapter, share_payload([file_param()]))
+        self.assertIn("could not be downloaded", handoff.await_args.args[0].text)
+        # No context, and the search answers with an error or with broken XML.
+        for index, status in enumerate((500, 207)):
+            self.search_status = status
+            self.search_hrefs = ["<broken"] if status == 207 else []
+            await self.deliver(adapter, share_payload([file_param()], mid=str(980 + index)), nonce=str(index) * 64)
+            self.assertIn("could not be downloaded", handoff.await_args.args[0].text)
+
+    async def test_unreadable_image_is_reported(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/fake.png", b"not an image at all")
+        await self.deliver(adapter, share_payload([file_param(data=b"not an image at all")]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.media_urls, [])
+        self.assertIn("could not be read", event.text)
+
     # -- outbound ------------------------------------------------------------
     def local_file(self, name, data):
         path = Path(SANDBOX.name) / name
@@ -357,6 +381,26 @@ class MediaTests(Harness):
         self.assertEqual(len(self.shares), 1)
         self.assertFalse(any(r[0] == "DELETE" for r in self.dav_requests))
         self.assertEqual(self.received, [])
+
+    async def test_folder_or_file_problems_fall_back_to_notice(self):
+        adapter = await self.helper()
+        self.mkcol_status = 403
+        await adapter.send_image_file("test-room", self.local_file("f.png", PNG))
+        self.assertFalse([r for r in self.dav_requests if r[0] == "PUT"])
+        self.mkcol_status = 201
+        await adapter.send_document("test-room", self.local_file("empty.txt", b""))
+        await adapter.send_document("test-room", str(Path(SANDBOX.name) / "missing.txt"))
+        await adapter.send_document("test-room", SANDBOX.name)  # a directory
+        self.assertFalse(self.shares)
+        self.assertEqual(len(self.received), 4)  # one notice each
+
+    async def test_disconnected_adapter_does_not_upload(self):
+        adapter = await self.helper()
+        path = self.local_file("g.png", PNG)
+        await adapter.disconnect()
+        result = await adapter.send_image_file("test-room", path)
+        self.assertFalse(result.success)
+        self.assertFalse(self.dav_requests)
 
     async def test_oversized_outbound_file_is_not_uploaded(self):
         adapter = await self.helper(max_attachment_mb=1)

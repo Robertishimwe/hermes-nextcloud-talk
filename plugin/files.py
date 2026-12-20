@@ -12,10 +12,11 @@ import os
 import re
 import secrets
 import time
-import xml.etree.ElementTree as ET
 from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import BasicAuth, ClientError, ClientTimeout
+
+from .protocol import ocs_data, ocs_envelope, parse_xml
 
 TRANSFER_TIMEOUT = ClientTimeout(total=120, connect=5, sock_connect=5, sock_read=30)
 MAX_FILES_PER_MESSAGE = 10
@@ -29,18 +30,6 @@ class TransferError(Exception):
 
 class TooLarge(TransferError):
     pass
-
-
-def parse_xml(data):
-    """Parse XML with DTDs (and so entity expansion) refused."""
-    class NoDTD(ET.TreeBuilder):
-        def doctype(self, name, pubid, system):
-            raise ValueError("XML DTDs are forbidden")
-
-    try:
-        return ET.fromstring(data, parser=ET.XMLParser(target=NoDTD()))
-    except ET.ParseError as exc:
-        raise ValueError("Malformed XML") from exc
 
 
 def safe_filename(name, default="file"):
@@ -134,8 +123,7 @@ class HelperFiles:
                                        timeout=self._adapter._lookup_timeout) as response:
             if response.status != 200:
                 return None
-            from .adapter import _ocs_envelope
-            messages = _ocs_envelope(await self._adapter._read_json(response))
+            messages = ocs_envelope(await self._adapter._read_json(response))
         for message in messages if isinstance(messages, list) else []:
             if not isinstance(message, dict) or str(message.get("id")) != str(message_id):
                 continue
@@ -262,9 +250,8 @@ class HelperFiles:
         if status != 200:
             await self._delete(rel)
             raise TransferError(f"share HTTP {status}")
-        from .adapter import _ocs_data
         try:
-            share_id = _ocs_data(payload).get("id")
+            share_id = ocs_data(payload).get("id")
         except ValueError as exc:
             raise TransferError("share unconfirmed") from exc
         return str(share_id) if share_id is not None else None

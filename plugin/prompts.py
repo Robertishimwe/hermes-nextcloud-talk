@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 
 from gateway.platforms.helpers import _sender_may_use_bot
 
+from .protocol import positive_id, room_token
+
 logger = logging.getLogger(__name__)
 
 EYES, CHECK, CROSS = "\U0001f440", "\u2705", "\u274c"
@@ -58,12 +60,11 @@ class ReactionsMixin:
     # -- bot reaction calls ----------------------------------------------------
     async def _bot_reaction(self, method, chat_id, message_id, emoji):
         """Signed bot call; never raises. True on success."""
-        from .adapter import _positive_id, _room_token
         if not self._session or self._session.closed:
             return False
         try:
-            url = (f"{self._base_url}/ocs/v2.php/apps/spreed/api/v1/bot/{_room_token(chat_id)}"
-                   f"/reaction/{_positive_id(message_id)}")
+            url = (f"{self._base_url}/ocs/v2.php/apps/spreed/api/v1/bot/{room_token(chat_id)}"
+                   f"/reaction/{positive_id(message_id)}")
             random_value = self._make_random()
             async with self._session.request(method, url, json={"reaction": emoji}, allow_redirects=False,
                                              timeout=self._lookup_timeout, headers={
@@ -146,8 +147,7 @@ class ReactionsMixin:
 
     async def _answer(self, prompt, answer, user_id, name):
         try:
-            source = self.build_source(chat_id=prompt.chat_id, chat_name=prompt.chat_id, chat_type="group",
-                                       user_id=user_id, user_name=name)
+            source = await self._source(prompt.chat_id, user_id, name, False)
             if not await _sender_may_use_bot(self, source) or prompt.resolved:
                 return
             if time.monotonic() > prompt.expires_at:

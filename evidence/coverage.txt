@@ -1,0 +1,16 @@
+# F1: branch coverage, offline suite on Hermes 1.0.8, 2026-12-20T20:51:27Z
+# command: coverage run --branch --source=plugin tests/run.py
+Ran 106 tests in 4.796s
+OK
+
+Name                 Stmts   Miss Branch BrPart  Cover
+------------------------------------------------------
+plugin/__init__.py      19      0      4      0   100%
+plugin/adapter.py      415     18    134      9    95%
+plugin/files.py        192     12     72      3    94%
+plugin/media.py        119      8     26      4    92%
+plugin/prompts.py      150     10     38      7    91%
+plugin/protocol.py      55      1     22      1    97%
+plugin/settings.py      14      0      6      0   100%
+------------------------------------------------------
+TOTAL                  964     49    302     24    94%
