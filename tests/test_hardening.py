@@ -363,6 +363,22 @@ class OfflineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.post(adapter, p, nonce=str(index) * 64)).status, 400, bad)
         handoff.assert_not_awaited()
 
+    async def test_backend_header_must_match_configured_server(self):
+        adapter = self.make(base_url="https://cloud.example.com")
+        handoff = self.admit(adapter)
+        cases = [("https://evil.example.com/", 401), ("http://cloud.example.com/", 401),
+                 ("https://cloud.example.com:8443/", 401), ("https://cloud.example.com/", 200),
+                 ("https://CLOUD.example.com", 200)]
+        for index, (backend, status) in enumerate(cases):
+            req = Request(payload(mid=str(500 + index)), str(index) * 64)
+            req.headers["X-Nextcloud-Talk-Backend"] = backend
+            self.assertEqual((await adapter._handle_webhook(req)).status, status, backend)
+        self.assertEqual(handoff.await_count, 2)
+        req = Request(payload(mid="510"), "d" * 64)
+        req.headers.add("X-Nextcloud-Talk-Backend", "https://cloud.example.com/")
+        req.headers.add("X-Nextcloud-Talk-Backend", "https://cloud.example.com/")
+        self.assertEqual((await adapter._handle_webhook(req)).status, 401)
+
     async def test_admission_false_allows_same_nonce_retry(self):
         adapter = self.make()
         handoff = self.admit(adapter, False)

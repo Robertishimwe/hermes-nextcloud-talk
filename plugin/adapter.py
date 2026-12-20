@@ -77,6 +77,12 @@ def _published_age(value):
     return (datetime.now(timezone.utc) - when).total_seconds()
 
 
+def _origin(url):
+    parts = urlsplit(url.strip())
+    port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme.lower(), (parts.hostname or "").lower(), port, parts.path.rstrip("/")
+
+
 def _room_token(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", value):
         raise ValueError("Invalid room token")
@@ -216,6 +222,12 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         for header in ("X-Nextcloud-Talk-Random", "X-Nextcloud-Talk-Signature"):
             if len(request.headers.getall(header, [])) != 1:
                 return web.Response(status=401)
+        backends = request.headers.getall("X-Nextcloud-Talk-Backend", [])
+        try:
+            if len(backends) > 1 or (backends and _origin(backends[0]) != _origin(self._base_url)):
+                return web.Response(status=401)
+        except ValueError:
+            return web.Response(status=401)
         nonce = request.headers["X-Nextcloud-Talk-Random"]
         signature = request.headers["X-Nextcloud-Talk-Signature"]
         raw_body = await request.read()  # aiohttp's application size limit applies.
