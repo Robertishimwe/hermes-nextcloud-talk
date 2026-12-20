@@ -190,7 +190,8 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         files = file_parameters(content.get("parameters"))
         if kind == "Activity":
             # System messages: only file shares (unnamed before Talk 23) matter.
-            if obj.get("name") not in {"file_shared", ""} or not files:
+            # Without files, Talk lost the file while rendering the webhook; the helper looks it up.
+            if obj.get("name") != "file_shared" and not (obj.get("name") == "" and files):
                 return None
         text = render(content["message"], content.get("parameters"))
         if not text and not files:
@@ -216,7 +217,8 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
             return web.Response(status=401)
         try:
             message = self._parse_message(raw_body)
-        except (ValueError, TypeError, UnicodeError, RecursionError):
+        except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+            logger.warning("[nextcloud-talk] Signed webhook rejected as malformed (%s)", type(exc).__name__)
             return web.Response(status=400)
         # No replay-state reads/mutations until after authentication/schema checks.
         if self._seen_nonces.get(nonce):
@@ -241,7 +243,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         if (nonce in self._pending_nonces or key in self._pending_events
                 or len(self._pending_events) >= self.MAX_INFLIGHT):
             return web.Response(status=503, headers={"Retry-After": "1"})
-        if files:
+        if files or message.kind == "Activity":
             if len(self._media_tasks) >= self.MAX_MEDIA_TASKS:
                 return web.Response(status=503, headers={"Retry-After": "1"})
             self._seen_nonces.put(nonce)
@@ -289,8 +291,14 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
                                  user_id=uid, user_name=name, is_bot=is_bot)
 
     async def _admit_media(self, room, mid, text, uid, name, is_bot, files):
+        logger.info("[nextcloud-talk] File share received (%d file(s) in webhook)", len(files))
         try:
             async with self._media_slots:
+                if not files:
+                    text, files = (await self._files.message_files(room, mid)) if self._files else ("", [])
+                    if not files:
+                        logger.warning("[nextcloud-talk] File share without a readable file; ignored")
+                        return
                 source = await self._source(room, uid, name, is_bot)
                 event = await build_media_event(self, source, room, mid, text, files)
                 await self.handle_message(event)

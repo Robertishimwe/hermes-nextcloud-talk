@@ -119,8 +119,8 @@ class HelperFiles:
         return bytes(data)
 
     # -- download ------------------------------------------------------------
-    async def _path_from_chat(self, room, message_id, file_id):
-        """Where the helper sees the file, from the message itself (room-scoped)."""
+    async def _context_message(self, room, message_id):
+        """The message as the helper sees it (room-scoped), or None."""
         url = (f"{self._adapter._base_url}/ocs/v2.php/apps/spreed/api/v1/chat/{quote(room, safe='')}"
                f"/{message_id}/context?limit=1&format=json")
         async with self._session().get(url, headers=self._ocs_headers(), allow_redirects=False,
@@ -129,12 +129,33 @@ class HelperFiles:
                 return None
             messages = ocs_envelope(await self._adapter._read_json(response))
         for message in messages if isinstance(messages, list) else []:
-            if not isinstance(message, dict) or str(message.get("id")) != str(message_id):
-                continue
-            params = message.get("messageParameters")
-            for param in params.values() if isinstance(params, dict) else []:
-                if isinstance(param, dict) and param.get("type") == "file" and param.get("id") == file_id:
-                    return param.get("path")
+            if isinstance(message, dict) and str(message.get("id")) == str(message_id):
+                return message
+        return None
+
+    async def message_files(self, room, message_id):
+        """(caption, files) of a file share as the helper sees it.
+
+        Talk renders the webhook without a viewer, and that rendering can lose
+        the file ("shared a file which is no longer available"). The helper's
+        own view of the message is accurate."""
+        try:
+            message = await self._context_message(room, message_id)
+            if message is None:
+                return "", []
+            files = file_parameters(message.get("messageParameters"))
+        except (*_NETWORK_ERRORS, ValueError, UnicodeError, RecursionError):
+            return "", []
+        caption = message.get("message") if isinstance(message.get("message"), str) else ""
+        return caption.replace("{file}", "").strip(), files
+
+    async def _path_from_chat(self, room, message_id, file_id):
+        """Where the helper sees the file, from the message itself (room-scoped)."""
+        message = await self._context_message(room, message_id)
+        params = message.get("messageParameters") if message else None
+        for param in params.values() if isinstance(params, dict) else []:
+            if isinstance(param, dict) and param.get("type") == "file" and param.get("id") == file_id:
+                return param.get("path")
         return None
 
     async def _path_from_search(self, file_id):

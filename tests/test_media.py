@@ -227,6 +227,33 @@ class MediaTests(Harness):
         self.assertEqual((await self.deliver(adapter, p, nonce="z" * 64)).status, 200)
         handoff.assert_not_awaited()
 
+    async def test_file_lost_in_webhook_is_recovered_through_the_helper(self):
+        # Talk renders the webhook without a viewer and can drop the file, leaving
+        # "{actor} shared a file which is no longer available" plus the caption.
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.dav["Talk/cat.png"] = PNG
+        self.context[("test-room", "900")] = [{"id": 900, "message": "what is this?", "messageParameters": {
+            "actor": {"type": "user", "id": "human", "name": "Test Person"},
+            "file": dict(file_param(), path="Talk/cat.png")}}]
+        lost = share_payload([], message="*{actor} shared a file which is no longer available*\n\nwhat is this?")
+        self.assertEqual((await self.deliver(adapter, lost)).status, 200)
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.text, "what is this?")
+        self.assertEqual(event.message_type, MessageType.PHOTO)
+        self.assertEqual(Path(event.media_urls[0]).read_bytes(), PNG)
+
+    async def test_file_share_nobody_can_read_is_dropped(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        lost = share_payload([], message="*{actor} shared a file which is no longer available*")
+        self.assertEqual((await self.deliver(adapter, lost)).status, 200)
+        handoff.assert_not_awaited()
+        plain = await self.connected()
+        handoff = self.admit(plain)
+        await self.deliver(plain, lost, nonce="q" * 64)
+        handoff.assert_not_awaited()
+
     async def test_legacy_empty_name_with_file_is_accepted(self):
         adapter = await self.helper()
         handoff = self.admit(adapter)
