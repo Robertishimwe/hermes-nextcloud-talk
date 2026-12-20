@@ -10,7 +10,8 @@ Platform id stays `nextcloud_talk` so existing sessions, env vars and cron deliv
    carries `published` (ISO-8601): reject events older than 10 min or >2 min in the future.
 3. **Backend pinning**: if `X-Nextcloud-Talk-Backend` is present, it must match `NC_TALK_BASE_URL`.
 4. **Transport safety**: refuse plain-HTTP `NC_TALK_BASE_URL` (except loopback) when helper-account
-   credentials are configured; default listener to `127.0.0.1` (explicit `0.0.0.0` still allowed).
+   credentials are configured. The listener default stays `0.0.0.0`: in the target setup a reverse
+   proxy reaches the container over the internal Docker network, and the port is never published.
 5. **Self-loop**: messages from the helper account (`users/<helper>`) are ignored — required once the
    helper posts files.
 
