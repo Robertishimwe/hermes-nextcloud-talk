@@ -389,6 +389,14 @@ class OfflineTests(unittest.IsolatedAsyncioTestCase):
         adapter = self.make(base_url="http://cloud.example.com")
         self.assertTrue(await adapter.connect())
 
+    async def test_helper_account_messages_are_never_admitted(self):
+        adapter = self.make(api_user="hermes-files", api_password="pw")
+        handoff = self.admit(adapter)
+        self.assertEqual((await self.post(adapter, payload("users/hermes-files", mid="600"))).status, 200)
+        handoff.assert_not_awaited()
+        await self.post(adapter, payload("users/hermes-files-2", mid="601"), nonce="e" * 64)
+        self.assertEqual(handoff.await_count, 1)
+
     async def test_admission_false_allows_same_nonce_retry(self):
         adapter = self.make()
         handoff = self.admit(adapter, False)

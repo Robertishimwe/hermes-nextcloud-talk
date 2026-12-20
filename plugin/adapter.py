@@ -152,6 +152,7 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         self._site = None
         self._owned_identity = None
         self._lifecycle_lock = asyncio.Lock()
+        self._helper_actor = f"users/{self._api_user}" if self._api_user else None
 
     def _make_random(self):
         return secrets.token_hex(32)
@@ -245,7 +246,9 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
             return web.Response(status=200)
         room, mid, text, uid, name, is_bot, actor_id, actor_type = message
         key = (room, mid)  # caches belong to exactly one adapter/bot identity
-        if self._seen_events.get(key) or (is_bot and self._ignore_bots):
+        # The helper account posts our outbound files; answering them would loop.
+        if (self._seen_events.get(key) or (is_bot and self._ignore_bots)
+                or actor_id == self._helper_actor):
             self._seen_nonces.put(nonce)
             self._seen_events.put(key)
             return web.Response(status=200)
