@@ -1,0 +1,114 @@
+{
+ "how": "bench/webhook_bench.py on this host (Oracle arm64, Python 3.14.9), loopback, fake Nextcloud, instant gateway handoff; client and server share one process. Medians of 6 interleaved runs (latency), 3 runs (memory).",
+ "versions": {
+  "new": "hermes-nctalk working tree (0.3.0-dev)",
+  "baseline": "Cliff3c 0.2.1 (44b7137)"
+ },
+ "results": {
+  "new": {
+   "E1_text_serial": {
+    "p50_ms_median": 0.55,
+    "p99_ms_median": 1.01,
+    "p99_ms_worst": 2.46,
+    "req_per_s_median": 1771.0,
+    "req_per_s_min": 1574,
+    "statuses": {
+     "200": 1000
+    },
+    "n_per_run": 1000
+   },
+   "E1_text": {
+    "p50_ms_median": 23.125,
+    "p99_ms_median": 38.955,
+    "p99_ms_worst": 54.85,
+    "req_per_s_median": 2064.5,
+    "req_per_s_min": 1835,
+    "statuses": {
+     "200": 2000
+    },
+    "n_per_run": 2000
+   },
+   "E1_media": {
+    "p50_ms_median": 22.66,
+    "p99_ms_median": 26.175,
+    "p99_ms_worst": 29.12,
+    "req_per_s_median": 2193.5,
+    "req_per_s_min": 2140,
+    "statuses": {
+     "200": 2000
+    },
+    "n_per_run": 2000
+   },
+   "E2_forged": {
+    "p50_ms_median": 18.84,
+    "p99_ms_median": 26.165,
+    "p99_ms_worst": 56.93,
+    "req_per_s_median": 2607.0,
+    "req_per_s_min": 2296,
+    "statuses": {
+     "401": 5000
+    },
+    "n_per_run": 5000
+   },
+   "E3_memory": {
+    "growth_mb_runs": [
+     7.2,
+     7.2,
+     7.2
+    ],
+    "caches_after": [
+     4096,
+     4096
+    ],
+    "requests": 50000
+   }
+  },
+  "baseline": {
+   "E1_text_serial": {
+    "p50_ms_median": 0.535,
+    "p99_ms_median": 0.9550000000000001,
+    "p99_ms_worst": 1.33,
+    "req_per_s_median": 1815.5,
+    "req_per_s_min": 1745,
+    "statuses": {
+     "200": 1000
+    },
+    "n_per_run": 1000
+   },
+   "E1_text": {
+    "p50_ms_median": 22.604999999999997,
+    "p99_ms_median": 36.379999999999995,
+    "p99_ms_worst": 51.27,
+    "req_per_s_median": 2086.0,
+    "req_per_s_min": 2061,
+    "statuses": {
+     "200": 2000
+    },
+    "n_per_run": 2000
+   },
+   "E2_forged": {
+    "p50_ms_median": 18.53,
+    "p99_ms_median": 29.14,
+    "p99_ms_worst": 32.1,
+    "req_per_s_median": 2577.5,
+    "req_per_s_min": 2432,
+    "statuses": {
+     "401": 5000
+    },
+    "n_per_run": 5000
+   },
+   "E3_memory": {
+    "growth_mb_runs": [
+     7.6,
+     7.6,
+     7.6
+    ],
+    "caches_after": [
+     4096,
+     4096
+    ],
+    "requests": 50000
+   }
+  }
+ }
+}
