@@ -20,10 +20,10 @@ requires_env:
     password: true
 optional_env:
   - name: NC_TALK_API_USER
-    description: Optional Nextcloud user for room-type lookup
+    description: Helper Nextcloud user (room member) for attachments and room-type lookup
     password: false
   - name: NC_TALK_API_PASSWORD
-    description: Optional app password for room-type lookup
+    description: App password of the helper user
     password: true
   - name: NC_TALK_WEBHOOK_HOST
     description: "Listener address (default: 0.0.0.0)"
@@ -36,6 +36,12 @@ optional_env:
     password: false
   - name: NC_TALK_IGNORE_BOTS
     description: "Ignore bots/Application/Service actors (default: true)"
+    password: false
+  - name: NC_TALK_UPLOAD_FOLDER
+    description: "Helper folder for files the agent sends (default: Talk/Hermes)"
+    password: false
+  - name: NC_TALK_MAX_ATTACHMENT_MB
+    description: "Largest attachment in either direction, in MB (default: 25)"
     password: false
   - name: NC_TALK_HOME_ROOM
     description: Default room token for cron delivery

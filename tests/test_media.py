@@ -1,0 +1,392 @@
+"""Attachments: Talk file shares in, helper-account uploads out."""
+from harness import *  # noqa: F401,F403  (installs the sandbox first)
+from harness import Harness
+import struct
+import time
+import zlib
+from gateway.session_envelope import _media_clause, _native_metadata
+
+
+def png_bytes():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b""))
+
+
+PNG = png_bytes()
+
+
+def file_param(file_id="42", name="cat.png", mimetype="image/png", size=None, data=PNG):
+    return {"type": "file", "id": file_id, "name": name, "mimetype": mimetype,
+            "size": str(len(data) if size is None else size), "path": name, "link": "https://x/f/" + file_id}
+
+
+def share_payload(files, message="{file}", mid="900", room="test-room", actor="users/human",
+                  name="file_shared", kind="Activity"):
+    params = {"actor": {"type": "user", "id": actor.split("/", 1)[1], "name": "Test Person"}}
+    for index, item in enumerate(files):
+        params["file" if index == 0 else f"file{index}"] = item
+    return {"type": kind, "actor": {"id": actor, "name": "Test Person", "type": "Person"},
+            "target": {"id": room},
+            "object": {"type": "Note", "id": mid, "name": name,
+                       "content": json.dumps({"message": message, "parameters": params})}}
+
+
+class MediaTests(Harness):
+    async def helper(self, **extra):
+        return await self.connected(api_user="helper", api_password="helper-pw", **extra)
+
+    def place(self, room, mid, path, data, file_id="42", **meta):
+        """Put a file in the helper's tree and make the chat context point at it."""
+        self.dav[path] = data
+        param = dict(file_param(file_id=file_id, data=data, **meta), path=path)
+        self.context[(room, mid)] = [{"id": int(mid), "messageParameters": {"file": param}}]
+
+    async def drain(self, adapter):
+        while adapter._media_tasks:
+            await asyncio.gather(*list(adapter._media_tasks), return_exceptions=True)
+
+    async def deliver(self, adapter, value, nonce=NONCE):
+        response = await self.post(adapter, value, nonce=nonce)
+        await self.drain(adapter)
+        return response
+
+    # -- inbound -------------------------------------------------------------
+    async def test_image_share_is_acknowledged_before_download_and_admitted_as_photo(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        self.dav_delay = 0.5
+        started = time.monotonic()
+        response = await self.post(adapter, share_payload([file_param()]))
+        self.assertEqual(response.status, 200)
+        self.assertLess(time.monotonic() - started, 0.3)
+        handoff.assert_not_awaited()
+        await self.drain(adapter)
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.message_type, MessageType.PHOTO)
+        self.assertEqual(event.media_types, ["image/png"])
+        self.assertEqual(Path(event.media_urls[0]).read_bytes(), PNG)
+        self.assertEqual(event.text, "")
+        self.assertIsNone(_media_clause(event))
+        self.assertIsNotNone(_native_metadata(event))
+        self.assertEqual(event.source.user_id, "human")
+
+    async def test_caption_is_kept_as_text(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.deliver(adapter, share_payload([file_param()], message="what breed is this?"))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.text, "what breed is this?")
+        self.assertEqual(len(event.media_urls), 1)
+
+    async def test_small_text_file_is_inlined(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        data = b"line one\nline two\n"
+        self.place("test-room", "900", "Talk/notes.txt", data, name="notes.txt", mimetype="text/plain")
+        await self.deliver(adapter, share_payload([file_param(name="notes.txt", mimetype="text/plain", data=data)]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.message_type, MessageType.DOCUMENT)
+        self.assertIn("[Content of notes.txt]:\nline one\nline two", event.text)
+        self.assertEqual(event.media_text_inlined, [True])
+        self.assertIsNone(_media_clause(event))
+
+    async def test_pdf_is_delivered_as_document_path_without_inlining(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        data = b"%PDF-1.4\n%fake\n"
+        self.place("test-room", "900", "Talk/report.pdf", data, name="report.pdf", mimetype="application/pdf")
+        await self.deliver(adapter, share_payload([file_param(name="report.pdf", mimetype="application/pdf", data=data)]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.message_type, MessageType.DOCUMENT)
+        self.assertEqual(event.media_types, ["application/pdf"])
+        self.assertEqual(event.media_filenames, ["report.pdf"])
+        self.assertEqual(event.media_text_inlined, [False])
+        self.assertNotIn("%PDF", event.text)
+
+    async def test_talk_voice_recording_becomes_voice_message(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        data = b"OggS" + b"\x00" * 60
+        name = "Talk recording from 2026-12-20 10-00-00 (hermes).ogg"
+        self.place("test-room", "900", "Talk/" + name, data, name=name, mimetype="audio/ogg")
+        await self.deliver(adapter, share_payload([file_param(name=name, mimetype="audio/ogg", data=data)]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.message_type, MessageType.VOICE)
+        self.assertTrue(event.media_types[0].startswith("audio/"))
+
+    async def test_oversized_attachment_is_not_downloaded(self):
+        adapter = await self.helper(max_attachment_mb=1)
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/big.bin", b"x")
+        await self.deliver(adapter, share_payload([file_param(name="big.bin", size=2 * 1024 * 1024)]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.media_urls, [])
+        self.assertIn("big.bin", event.text)
+        self.assertIn("1 MB", event.text)
+        self.assertFalse([r for r in self.dav_requests if r[0] == "GET"])
+
+    async def test_body_larger_than_announced_is_cut_off(self):
+        adapter = await self.helper(max_attachment_mb=1)
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/lie.bin", b"x" * (1024 * 1024 + 10), mimetype="application/octet-stream")
+        await self.deliver(adapter, share_payload([file_param(name="lie.bin", mimetype="application/octet-stream", size=10)]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.media_urls, [])
+        self.assertIn("lie.bin", event.text)
+
+    async def test_chunked_body_without_length_is_capped(self):
+        adapter = await self.helper(max_attachment_mb=1)
+        handoff = self.admit(adapter)
+        self.dav_chunked = True
+        self.place("test-room", "900", "Talk/lie.bin", b"x" * (1024 * 1024 + 10), mimetype="application/octet-stream")
+        await self.deliver(adapter, share_payload([file_param(name="lie.bin", mimetype="application/octet-stream", size=10)]))
+        self.assertEqual(handoff.await_args.args[0].media_urls, [])
+        self.place("test-room", "901", "Talk/ok.png", PNG)
+        await self.deliver(adapter, share_payload([file_param()], mid="901"), nonce="c" * 64)
+        self.assertEqual(Path(handoff.await_args.args[0].media_urls[0]).read_bytes(), PNG)
+
+    async def test_without_helper_account_the_agent_is_told_why(self):
+        adapter = await self.connected()
+        handoff = self.admit(adapter)
+        await self.deliver(adapter, share_payload([file_param()], message="see this"))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.media_urls, [])
+        self.assertTrue(event.text.startswith("see this"))
+        self.assertIn("helper account", event.text)
+
+    async def test_search_fallback_when_chat_context_is_unavailable(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.dav["Shared/cat.png"] = PNG
+        self.search_hrefs = ["/remote.php/dav/files/helper/Shared/cat.png"]
+        await self.deliver(adapter, share_payload([file_param()]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(Path(event.media_urls[0]).read_bytes(), PNG)
+        query = next(r[2] for r in self.dav_requests if r[0] == "SEARCH")
+        self.assertIn(b"<d:literal>42</d:literal>", query)
+        self.assertIn(b"/files/helper", query)
+
+    async def test_context_with_other_file_id_is_not_trusted(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/other.png", PNG, file_id="43")
+        await self.deliver(adapter, share_payload([file_param(file_id="42")]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.media_urls, [])
+        self.assertFalse([r for r in self.dav_requests if r[0] == "GET"])
+
+    async def test_unsafe_paths_are_never_requested(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        for index, path in enumerate(("../../admin/files/secret.txt", "Talk/../../x", "/", "a/\x00b")):
+            mid = str(910 + index)
+            self.context[("test-room", mid)] = [{"id": int(mid), "messageParameters": {
+                "file": dict(file_param(), path=path)}}]
+            await self.deliver(adapter, share_payload([file_param()], mid=mid), nonce=str(index) * 64)
+            self.assertEqual(handoff.await_args.args[0].media_urls, [], path)
+        self.search_hrefs = ["/remote.php/dav/files/admin/secret.txt", "/remote.php/dav/files/helper/../admin/x"]
+        await self.deliver(adapter, share_payload([file_param()], mid="920"), nonce="s" * 64)
+        self.assertEqual(handoff.await_args.args[0].media_urls, [])
+        self.assertFalse([r for r in self.dav_requests if r[0] == "GET"])
+
+    async def test_several_files_in_one_message(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.dav["Talk/a.png"] = PNG
+        self.dav["Talk/b.txt"] = b"bee"
+        a = dict(file_param(file_id="1", name="a.png"), path="Talk/a.png")
+        b = dict(file_param(file_id="2", name="b.txt", mimetype="text/plain", data=b"bee"), path="Talk/b.txt")
+        self.context[("test-room", "900")] = [{"id": 900, "messageParameters": {"file": a, "file1": b}}]
+        await self.deliver(adapter, share_payload([file_param(file_id="1", name="a.png"),
+                                                   file_param(file_id="2", name="b.txt", mimetype="text/plain", data=b"bee")]))
+        event = handoff.await_args.args[0]
+        self.assertEqual(len(event.media_urls), 2)
+        self.assertEqual(event.message_type, MessageType.PHOTO)
+        self.assertIsNone(_media_clause(event))
+
+    async def test_helper_account_shares_are_ignored(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        self.assertEqual((await self.deliver(adapter, share_payload([file_param()], actor="users/helper"))).status, 200)
+        handoff.assert_not_awaited()
+        self.assertFalse(self.dav_requests)
+
+    async def test_other_system_messages_are_ignored(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        for index, name in enumerate(("user_added", "call_started", "message_deleted")):
+            p = share_payload([], message="{actor} did something", name=name, mid=str(930 + index))
+            self.assertEqual((await self.deliver(adapter, p, nonce=str(index) * 64)).status, 200)
+        p = share_payload([], message="no file here", name="file_shared", mid="940")
+        self.assertEqual((await self.deliver(adapter, p, nonce="z" * 64)).status, 200)
+        handoff.assert_not_awaited()
+
+    async def test_legacy_empty_name_with_file_is_accepted(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.deliver(adapter, share_payload([file_param()], name=""))
+        self.assertEqual(len(handoff.await_args.args[0].media_urls), 1)
+
+    async def test_invalid_file_parameters_are_rejected(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        bad = [dict(file_param(), id="abc"), dict(file_param(), id="0"), dict(file_param(), size="-1"),
+               dict(file_param(), name=7), dict(file_param(), mimetype=None)]
+        for index, item in enumerate(bad):
+            response = await self.deliver(adapter, share_payload([item], mid=str(950 + index)), nonce=str(index) * 64)
+            self.assertEqual(response.status, 400, item)
+        many = [file_param(file_id=str(i + 1)) for i in range(11)]
+        self.assertEqual((await self.deliver(adapter, share_payload(many, mid="960"), nonce="m" * 64)).status, 400)
+        handoff.assert_not_awaited()
+
+    async def test_redelivery_of_a_share_is_admitted_once(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.deliver(adapter, share_payload([file_param()]))
+        await self.deliver(adapter, share_payload([file_param()]), nonce="r" * 64)
+        self.assertEqual(handoff.await_count, 1)
+
+    async def test_pending_media_work_is_bounded(self):
+        adapter = await self.helper()
+        self.admit(adapter)
+        self.dav_delay = 5
+        adapter.MAX_MEDIA_TASKS = 2
+        statuses = []
+        for index in range(3):
+            self.place("test-room", str(970 + index), "Talk/cat.png", PNG)
+            response = await self.post(adapter, share_payload([file_param()], mid=str(970 + index)),
+                                       nonce=str(index) * 64)
+            statuses.append(response.status)
+        self.assertEqual(statuses, [200, 200, 503])
+
+    async def test_disconnect_cancels_pending_downloads(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.dav_delay = 30
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.post(adapter, share_payload([file_param()]))
+        await asyncio.sleep(0.05)
+        self.assertTrue(adapter._media_tasks)
+        await asyncio.wait_for(adapter.disconnect(), 3)
+        self.assertFalse(adapter._media_tasks)
+        handoff.assert_not_awaited()
+
+    async def test_mentions_are_rendered_in_text_messages(self):
+        adapter = self.make()
+        handoff = self.admit(adapter)
+        p = payload(text="hi {mention-user1} and {mention-call1}")
+        p["object"]["content"] = json.dumps({"message": "hi {mention-user1} and {mention-call1}", "parameters": {
+            "mention-user1": {"type": "user", "id": "ada", "name": "Ada Lovelace"},
+            "mention-call1": {"type": "call", "id": "room", "name": "Everyone"}}})
+        await self.post(adapter, p)
+        self.assertEqual(handoff.await_args.args[0].text, "hi @Ada Lovelace and @Everyone")
+
+    # -- outbound ------------------------------------------------------------
+    def local_file(self, name, data):
+        path = Path(SANDBOX.name) / name
+        path.write_bytes(data)
+        return str(path)
+
+    async def test_image_file_is_uploaded_and_shared_with_caption(self):
+        adapter = await self.helper()
+        path = self.local_file("chart.png", PNG)
+        result = await adapter.send_image_file("test-room", path, caption="Here is the chart", reply_to="12")
+        self.assertTrue(result.success, result.error)
+        share = self.shares[-1]
+        self.assertEqual(share["shareType"], "10")
+        self.assertEqual(share["shareWith"], "test-room")
+        self.assertTrue(share["path"].startswith("/Talk/Hermes/"))
+        self.assertTrue(share["path"].endswith("-chart.png"))
+        self.assertEqual(json.loads(share["talkMetaData"]), {"caption": "Here is the chart", "replyTo": 12})
+        self.assertEqual(self.dav[share["path"].lstrip("/")], PNG)
+        self.assertEqual(self.received, [])  # nothing through the bot endpoint
+
+    async def test_voice_is_shared_as_voice_message(self):
+        adapter = await self.helper()
+        result = await adapter.send_voice("test-room", self.local_file("reply.ogg", b"OggS" + b"\0" * 40))
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(json.loads(self.shares[-1]["talkMetaData"]), {"messageType": "voice-message"})
+
+    async def test_document_uses_given_name_and_video_works(self):
+        adapter = await self.helper()
+        result = await adapter.send_document("test-room", self.local_file("tmp123", b"data"), file_name="report.csv")
+        self.assertTrue(result.success, result.error)
+        self.assertTrue(self.shares[-1]["path"].endswith("-report.csv"))
+        self.assertNotIn("talkMetaData", self.shares[-1])
+        result = await adapter.send_video("test-room", self.local_file("clip.mp4", b"\0\0\0\x18ftypmp42"))
+        self.assertTrue(result.success, result.error)
+
+    async def test_upload_folder_is_created_once(self):
+        adapter = await self.helper()
+        self.mkcol_status = 405  # already exists
+        for name in ("a.png", "b.png"):
+            self.assertTrue((await adapter.send_image_file("test-room", self.local_file(name, PNG))).success)
+        mkcols = [r[1] for r in self.dav_requests if r[0] == "MKCOL"]
+        self.assertEqual(mkcols, ["/remote.php/dav/files/helper/Talk", "/remote.php/dav/files/helper/Talk/Hermes"])
+
+    async def test_failed_upload_falls_back_to_notice(self):
+        adapter = await self.helper()
+        self.put_status = 507
+        result = await adapter.send_document("test-room", self.local_file("x.txt", b"x"), file_name="x.txt")
+        self.assertFalse(self.shares)
+        self.assertEqual(len(self.received), 1)  # friendly notice through the bot
+        self.assertNotIn(SANDBOX.name, self.received[0][1]["message"])
+        self.assertTrue(result.success)
+
+    async def test_refused_share_removes_the_upload(self):
+        adapter = await self.helper()
+        self.share_status, self.share_body = 404, ocs([], code=404, status="failure")
+        await adapter.send_image_file("test-room", self.local_file("c.png", PNG))
+        self.assertTrue(any(r[0] == "DELETE" for r in self.dav_requests))
+        self.assertFalse([p for p in self.dav if p.startswith("Talk/Hermes/")])
+
+    async def test_unconfirmed_share_is_not_retried_or_deleted(self):
+        adapter = await self.helper()
+        self.share_status, self.share_raw = 200, b"{broken"
+        result = await adapter.send_image_file("test-room", self.local_file("d.png", PNG))
+        self.assertFalse(result.success)
+        self.assertEqual(result.raw_response.get("delivery_state"), "unknown")
+        self.assertEqual(len(self.shares), 1)
+        self.assertFalse(any(r[0] == "DELETE" for r in self.dav_requests))
+        self.assertEqual(self.received, [])
+
+    async def test_oversized_outbound_file_is_not_uploaded(self):
+        adapter = await self.helper(max_attachment_mb=1)
+        result = await adapter.send_document("test-room", self.local_file("big", b"x" * (1024 * 1024 + 1)))
+        self.assertFalse([r for r in self.dav_requests if r[0] == "PUT"])
+        self.assertTrue(result.success)  # the notice went out
+        self.assertEqual(len(self.received), 1)
+
+    async def test_without_helper_outbound_media_sends_the_standard_notice(self):
+        adapter = await self.connected()
+        await adapter.send_image_file("test-room", self.local_file("e.png", PNG))
+        self.assertFalse(self.dav_requests)
+        self.assertEqual(len(self.received), 1)
+
+    async def test_remote_image_url_is_fetched_and_shared(self):
+        adapter = await self.helper()
+        cached = self.local_file("remote.png", PNG)
+        with patch("gateway.platforms.base.cache_image_from_url", AsyncMock(return_value=cached)):
+            result = await adapter.send_image("test-room", "https://example.com/a.png", caption="look")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(json.loads(self.shares[-1]["talkMetaData"]), {"caption": "look"})
+        with patch("gateway.platforms.base.cache_image_from_url", AsyncMock(side_effect=ValueError("blocked"))):
+            await adapter.send_image("test-room", "https://example.com/b.png")
+        self.assertEqual(self.received[-1][1]["message"], "https://example.com/b.png")
+
+    async def test_bot_endpoint_never_sees_account_credentials(self):
+        adapter = await self.helper()
+        await adapter.send("test-room", "plain text")
+        self.assertEqual(len(self.received), 1)  # the fake asserts no Authorization header
+
+
+if __name__ == "__main__":
+    run()

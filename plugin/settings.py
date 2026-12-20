@@ -10,6 +10,8 @@ ENV_KEYS = {
     "webhook_port": "NC_TALK_WEBHOOK_PORT",
     "webhook_path": "NC_TALK_WEBHOOK_PATH",
     "ignore_bots": "NC_TALK_IGNORE_BOTS",
+    "upload_folder": "NC_TALK_UPLOAD_FOLDER",
+    "max_attachment_mb": "NC_TALK_MAX_ATTACHMENT_MB",
 }
 
 

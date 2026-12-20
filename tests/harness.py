@@ -128,6 +128,20 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.lookup_body = ocs({"type": 1})
         self.lookup_delay = 0
         self.lookup_raw = None
+        # Fake helper-account file tree and file APIs.
+        self.dav = {}
+        self.dav_requests = []
+        self.dav_delay = 0
+        self.dav_chunked = False
+        self.context = {}
+        self.search_hrefs = []
+        self.search_status = 207
+        self.put_status = 201
+        self.mkcol_status = 201
+        self.shares = []
+        self.share_status = 200
+        self.share_body = ocs({"id": 77})
+        self.share_raw = None
 
     async def asyncTearDown(self):
         for adapter in self.adapters:
@@ -184,7 +198,68 @@ class Harness(unittest.IsolatedAsyncioTestCase):
                                     content_type="application/xml")
             return web.json_response(self.lookup_body, status=self.lookup_status)
 
+        def helper_auth(request):
+            self.assertTrue(request.headers.get("Authorization", "").startswith("Basic "))
+
+        async def context(request):
+            helper_auth(request)
+            key = (request.match_info["room"], request.match_info["mid"])
+            value = self.context.get(key, 404)
+            if isinstance(value, int):
+                return web.json_response(ocs([], code=value, status="failure"), status=value)
+            return web.json_response(ocs(value))
+
+        async def search(request):
+            helper_auth(request)
+            self.dav_requests.append(("SEARCH", request.raw_path, await request.read()))
+            responses = "".join(f"<d:response><d:href>{href}</d:href></d:response>" for href in self.search_hrefs)
+            body = f'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{responses}</d:multistatus>'
+            return web.Response(status=self.search_status, body=body.encode(), content_type="application/xml")
+
+        async def dav(request):
+            helper_auth(request)
+            path = request.match_info["path"]
+            self.dav_requests.append((request.method, request.raw_path, request.match_info["user"]))
+            if self.dav_delay:
+                await asyncio.sleep(self.dav_delay)
+            if request.method == "GET":
+                if path not in self.dav:
+                    return web.Response(status=404)
+                if not self.dav_chunked:
+                    return web.Response(body=self.dav[path], content_type="application/octet-stream")
+                response = web.StreamResponse()
+                response.enable_chunked_encoding()
+                await response.prepare(request)
+                data = self.dav[path]
+                for start in range(0, len(data), 65536):
+                    await response.write(data[start:start + 65536])
+                await response.write_eof()
+                return response
+            if request.method == "MKCOL":
+                return web.Response(status=self.mkcol_status)
+            if request.method == "PUT":
+                body = await request.read()
+                if self.put_status in (201, 204):
+                    self.dav[path] = body
+                return web.Response(status=self.put_status)
+            if request.method == "DELETE":
+                self.dav.pop(path, None)
+                return web.Response(status=204)
+            return web.Response(status=405)
+
+        async def share(request):
+            helper_auth(request)
+            self.assertEqual(request.headers["OCS-APIRequest"], "true")
+            self.shares.append(dict(await request.post()))
+            if self.share_raw is not None:
+                return web.Response(status=self.share_status, body=self.share_raw)
+            return web.json_response(self.share_body, status=self.share_status)
+
         app = web.Application()
+        app.router.add_get("/ocs/v2.php/apps/spreed/api/v1/chat/{room}/{mid}/context", context)
+        app.router.add_route("SEARCH", "/remote.php/dav/", search)
+        app.router.add_route("*", "/remote.php/dav/files/{user}/{path:.*}", dav)
+        app.router.add_post("/ocs/v2.php/apps/files_sharing/api/v1/shares", share)
         app.router.add_post("/ocs/v2.php/apps/spreed/api/v1/bot/{room}/message", send)
         app.router.add_get("/ocs/v2.php/apps/spreed/api/v4/room/{room}", room)
         server = TestServer(app, host="127.0.0.1")

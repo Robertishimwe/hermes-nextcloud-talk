@@ -26,6 +26,8 @@ except ImportError:  # aiohttp 3.9-era compatibility
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 
+from .files import HelperFiles, file_parameters, parse_xml
+from .media import MediaSendMixin, build_media_event, render
 from .settings import boolean, setting
 
 logger = logging.getLogger(__name__)
@@ -89,10 +91,9 @@ def _room_token(value):
     return value
 
 
-def _ocs_data(payload):
-    """Accept OCS v1/v2 success codes, never HTTP success alone.
-    Handles both JSON and XML responses; tolerates empty data (NC 32+).
-    """
+def _ocs_envelope(payload):
+    """The ``data`` of an OCS v1/v2 success envelope, whatever its type.
+    Success is the OCS status code, never HTTP success alone."""
     if not isinstance(payload, dict) or not isinstance(payload.get("ocs"), dict):
         raise ValueError("Invalid OCS envelope")
     ocs = payload["ocs"]
@@ -102,10 +103,15 @@ def _ocs_data(payload):
     code = meta.get("statuscode")
     if type(code) not in (int, str) or str(code) not in {"100", "200", "201"} or meta.get("status") != "ok":
         raise ValueError("OCS did not acknowledge success")
-    # NC 32+ returns empty <data/> with no message ID — treat as success with no ID
     if "data" not in ocs:
         raise ValueError("Missing OCS data")
-    data = ocs.get("data")
+    return ocs["data"]
+
+
+def _ocs_data(payload):
+    """Dict data of an OCS success envelope (JSON or XML). NC 32+ may send an
+    empty ``data`` with no message id: success without an id."""
+    data = _ocs_envelope(payload)
     if data is None or data == []:
         return {}
     if not isinstance(data, dict):
@@ -113,7 +119,7 @@ def _ocs_data(payload):
     return data
 
 
-class NextcloudTalkAdapter(BasePlatformAdapter):
+class NextcloudTalkAdapter(MediaSendMixin, BasePlatformAdapter):
     REPLAY_TTL = 300
     MAX_EVENT_AGE = 600
     MAX_CLOCK_SKEW = 120
@@ -125,6 +131,8 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
     ROOM_CACHE_LIMIT = 1024
     LOOKUP_BACKOFF = 30
     LOOKUP_BACKOFF_MAX = 300
+    MAX_MEDIA_TASKS = 32
+    MEDIA_CONCURRENCY = 4
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("nextcloud_talk"))
@@ -153,6 +161,19 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         self._owned_identity = None
         self._lifecycle_lock = asyncio.Lock()
         self._helper_actor = f"users/{self._api_user}" if self._api_user else None
+        max_mb = int(setting(extra, "max_attachment_mb", 25))
+        if not 1 <= max_mb <= 1024:
+            raise ValueError("max_attachment_mb must be between 1 and 1024")
+        self._files = None
+        if self._api_user and self._api_pass:
+            self._files = HelperFiles(self, self._api_user, self._api_pass, max_bytes=max_mb * 1024 * 1024,
+                                      upload_folder=setting(extra, "upload_folder", "Talk/Hermes"))
+        # Talk gives a webhook 5 s, so attachments are fetched after the 200.
+        self._media_tasks = set()
+        self._media_slots = asyncio.Semaphore(self.MEDIA_CONCURRENCY)
+
+    def holds_unadmitted_input(self):
+        return bool(self._media_tasks)
 
     def _make_random(self):
         return secrets.token_hex(32)
@@ -178,7 +199,7 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         payload = json.loads(raw_body)
         if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
             raise ValueError("Invalid event")
-        if payload["type"] != "Create":
+        if payload["type"] not in {"Create", "Activity"}:
             return None
         # The timestamp is inside the signed body, so a captured request cannot
         # be replayed once the nonce and event caches have forgotten it.
@@ -208,15 +229,20 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         content = json.loads(raw_content)
         if not isinstance(content, dict) or not isinstance(content.get("message"), str):
             raise ValueError("Invalid nested content")
-        text = content["message"].strip()
-        if not text:
+        files = file_parameters(content.get("parameters"))
+        if payload["type"] == "Activity":
+            # System messages: only file shares (unnamed before Talk 23) matter.
+            if obj.get("name") not in {"file_shared", ""} or not files:
+                return None
+        text = render(content["message"], content.get("parameters"))
+        if not text and not files:
             return None
         is_bot = actor_id.startswith("bots/") or actor_type in {"Application", "Service"}
         # Preserve guests/bots namespaces; only remove the leading users/ prefix.
         user_id = actor_id.removeprefix("users/")
         if not user_id:
             raise ValueError("Empty user identity")
-        return room, message_id, text, user_id, actor_name, is_bot, actor_id, actor_type
+        return room, message_id, text, user_id, actor_name, is_bot, actor_id, files
 
     async def _handle_webhook(self, request):
         # Reject duplicate security headers instead of selecting an arbitrary one.
@@ -244,7 +270,7 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         if message is None:
             self._seen_nonces.put(nonce)
             return web.Response(status=200)
-        room, mid, text, uid, name, is_bot, actor_id, actor_type = message
+        room, mid, text, uid, name, is_bot, actor_id, files = message
         key = (room, mid)  # caches belong to exactly one adapter/bot identity
         # The helper account posts our outbound files; answering them would loop.
         if (self._seen_events.get(key) or (is_bot and self._ignore_bots)
@@ -257,14 +283,20 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         if (nonce in self._pending_nonces or key in self._pending_events
                 or len(self._pending_events) >= self.MAX_INFLIGHT):
             return web.Response(status=503, headers={"Retry-After": "1"})
+        if files:
+            if len(self._media_tasks) >= self.MAX_MEDIA_TASKS:
+                return web.Response(status=503, headers={"Retry-After": "1"})
+            self._seen_nonces.put(nonce)
+            self._seen_events.put(key)
+            task = asyncio.create_task(self._admit_media(room, mid, text, uid, name, is_bot, files))
+            self._media_tasks.add(task)
+            task.add_done_callback(self._media_tasks.discard)
+            return web.Response(status=200)
         self._pending_nonces.add(nonce)
         self._pending_events.add(key)
         event = None
         try:
-            room_type = await self._get_room_type(room)
-            source = self.build_source(chat_id=room, chat_name=room,
-                                       chat_type="dm" if room_type == 1 else "group",
-                                       user_id=uid, user_name=name, is_bot=is_bot)
+            source = await self._source(room, uid, name, is_bot)
             # Native admission refuses adapter metadata on this platform.
             event = MessageEvent(text=text, message_type=MessageType.TEXT,
                                  source=source, message_id=mid)
@@ -293,6 +325,24 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
             self._pending_nonces.discard(nonce)
             self._pending_events.discard(key)
 
+    async def _source(self, room, uid, name, is_bot):
+        room_type = await self._get_room_type(room)
+        return self.build_source(chat_id=room, chat_name=room, chat_type="dm" if room_type == 1 else "group",
+                                 user_id=uid, user_name=name, is_bot=is_bot)
+
+    async def _admit_media(self, room, mid, text, uid, name, is_bot, files):
+        try:
+            async with self._media_slots:
+                source = await self._source(room, uid, name, is_bot)
+                event = await build_media_event(self, source, room, mid, text, files)
+                await self.handle_message(event)
+            if getattr(event, "_gateway_accepted", None) is False:
+                logger.warning("[nextcloud-talk] Gateway refused a message with attachments")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("[nextcloud-talk] Message with attachments could not be admitted")
+
     async def _dispatch_inline_reply(self, event, **kwargs):
         # Current SDK's busy /new, /stop, /approve and clarify bypass paths
         # dispatch successfully but leave the admission receipt False. Keep ALL
@@ -310,16 +360,7 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
         if "xml" in content_type:
             # NC 32 can return XML despite Accept: application/json. Reject
             # DTDs at the parser (also covers UTF-16), never expand entities.
-            import xml.etree.ElementTree as ET
-
-            class NoDTD(ET.TreeBuilder):
-                def doctype(self, name, pubid, system):
-                    raise ValueError("OCS XML DTDs are forbidden")
-
-            try:
-                root = ET.fromstring(data, parser=ET.XMLParser(target=NoDTD()))
-            except ET.ParseError as exc:
-                raise ValueError("Malformed OCS XML") from exc
+            root = parse_xml(data)
             if root.tag != "ocs" or len(root.findall("meta")) != 1 or len(root.findall("data")) != 1:
                 raise ValueError("Invalid OCS XML envelope")
 
@@ -436,6 +477,10 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
                 return False
 
     async def _cleanup(self):
+        pending = [task for task in self._media_tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         runner, session = self._runner, self._session
         self._runner = self._site = self._session = None
         try:
