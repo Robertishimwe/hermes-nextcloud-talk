@@ -5,6 +5,9 @@
 !/LICENSE
 !/plugin/
 !/tests/
+!/PLAN.md
+!/bench/
+!/evidence/
 
 # Runtime/generated files must never ship.
 **/__pycache__/
