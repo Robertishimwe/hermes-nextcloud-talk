@@ -326,11 +326,19 @@ class OfflineTests(unittest.IsolatedAsyncioTestCase):
         event = handoff.await_args.args[0]
         self.assertTrue(event.source.is_bot)
         self.assertEqual(event.source.user_id, "bots/reporter")
-        self.assertEqual(event.metadata["nextcloud_actor_id"], "bots/reporter")
+        self.assertEqual(event.source.user_id, "bots/reporter")
         await self.post(adapter, payload("guests/users/guest", mid="124"), nonce="g" * 64)
         event = handoff.await_args.args[0]
         self.assertFalse(event.source.is_bot)
         self.assertEqual(event.source.user_id, "guests/users/guest")
+
+    async def test_events_pass_native_admission_metadata_check(self):
+        from gateway.session_envelope import _native_metadata
+        adapter = self.make(ignore_bots=False)
+        handoff = self.admit(adapter)
+        for index, actor in enumerate(("users/human", "bots/reporter", "guests/abc")):
+            await self.post(adapter, payload(actor, mid=str(200 + index)), nonce=str(index) * 64)
+            self.assertIsNotNone(_native_metadata(handoff.await_args.args[0]), actor)
 
     async def test_admission_false_allows_same_nonce_retry(self):
         adapter = self.make()

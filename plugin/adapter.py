@@ -231,10 +231,9 @@ class NextcloudTalkAdapter(BasePlatformAdapter):
             source = self.build_source(chat_id=room, chat_name=room,
                                        chat_type="dm" if room_type == 1 else "group",
                                        user_id=uid, user_name=name, is_bot=is_bot)
+            # Native admission refuses adapter metadata on this platform.
             event = MessageEvent(text=text, message_type=MessageType.TEXT,
-                                 source=source, message_id=mid,
-                                 metadata={"nextcloud_actor_id": actor_id,
-                                           "nextcloud_actor_type": actor_type})
+                                 source=source, message_id=mid)
             await self.handle_message(event)
             # Modern SDK: explicit False is failed admission. Older handlers
             # lack the receipt (None): successful return retains legacy meaning.
