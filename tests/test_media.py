@@ -346,6 +346,14 @@ class MediaTests(Harness):
         path.write_bytes(data)
         return str(path)
 
+    async def test_captionless_share_named_message_is_admitted(self):
+        # Talk 25 sends a captionless phone upload as an Activity named "message".
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        self.assertEqual((await self.deliver(adapter, share_payload([file_param()], name="message"))).status, 200)
+        self.assertEqual(handoff.await_args.args[0].message_type, MessageType.PHOTO)
+
     async def test_image_file_is_uploaded_and_shared_with_caption(self):
         adapter = await self.helper()
         path = self.local_file("chart.png", PNG)

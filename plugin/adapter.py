@@ -210,9 +210,11 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
             raise ValueError("Invalid nested content")
         files = file_parameters(content.get("parameters"))
         if kind == "Activity":
-            # System messages: only file shares (unnamed before Talk 23) matter.
-            # Without files, Talk lost the file while rendering the webhook; the helper looks it up.
-            if obj.get("name") != "file_shared" and not (obj.get("name") == "" and files):
+            # System messages: only file shares matter. Talk names them "file_shared",
+            # "" (before Talk 23) or "message" (Talk 25, no caption); any Activity that
+            # carries a file counts. Without files, Talk lost the file while rendering
+            # the webhook; the helper looks it up.
+            if obj.get("name") != "file_shared" and not files:
                 note_ignored("system message", name=str(obj.get("name"))[:64], files=len(files))
                 return None
         text = render(content["message"], content.get("parameters"))
