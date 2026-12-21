@@ -29,7 +29,26 @@
   fail closed. The plugin no longer imports private Hermes helpers.
 - New settings `NC_TALK_ALLOWED_USERS` and `NC_TALK_ALLOW_ALL_USERS`, a per-platform allowlist like the
   built-in adapters have. `GATEWAY_ALLOWED_USERS` keeps working.
-- Tests: shared harness, 125 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
+- Voice notes are converted only from local files with a known audio extension, and ffmpeg may read
+  only that file. A stuck or cancelled conversion leaves no process or temporary folder behind; when
+  ffmpeg cannot start, the note goes out as a plain audio file.
+- `NC_TALK_MAX_ATTACHMENT_MB` now accepts 1 to 100. Uploads are streamed from disk instead of being
+  read into memory first.
+- Shutting down while an attachment is still downloading no longer hands a half-finished message to
+  the agent.
+- A conversation the helper account cannot see (403/404) no longer pauses room lookups for every other
+  conversation.
+- A message with more than 10 attachments is no longer rejected: the first 10 are fetched and the agent
+  is told how many were left out.
+- Mentions in a caption read through the helper account render as `@name`, like in ordinary messages.
+- Helper accounts with names such as `hermes@example.com` can download files found by search.
+- When the upload folder was deleted on the server, it is recreated and the upload retried once.
+- Reaction answers: at most 32 are processed at a time, a person who may not answer a card is told so
+  once, and display names are cleaned before they are quoted in a reply. A failing allowlist check is
+  logged without the user id.
+- A message delivered twice while it waits for an attachment is added only once. A held attachment the
+  gateway refuses is logged.
+- Tests: shared harness, 145 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
   `bench/e2e_live.py` runs a live end-to-end suite against a real server.
 
 ## 0.2.1
