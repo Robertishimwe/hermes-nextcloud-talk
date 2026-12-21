@@ -1,0 +1,29 @@
+Fresh install on a clean Hermes home, following README.md (PLAN H4)
+2026-12-21, Hermes 1.0.8, commit 569c968
+
+1. Empty HERMES_HOME, then:
+   hermes plugins install Robertishimwe/hermes-nextcloud-talk#plugin --enable
+   -> "Plugin installed: Robertishimwe/hermes-nextcloud-talk#plugin", "Plugin nextcloud-talk enabled."
+   plugins/.install-metadata.json:
+     "nextcloud-talk": {"pinned": false, "revision": "569c9683...",
+                        "source": "https://github.com/Robertishimwe/hermes-nextcloud-talk.git#plugin"}
+   hermes plugins update nextcloud-talk -> "already up to date" (tracked from the repo)
+
+2. .env with only the README's settings: NC_TALK_BASE_URL, NC_TALK_BOT_SECRET, NC_TALK_API_USER,
+   NC_TALK_API_PASSWORD, NC_TALK_ALLOWED_USERS=<one user id>, NC_TALK_WEBHOOK_PORT=18788
+   (no GATEWAY_ALLOWED_USERS).
+
+3. hermes gateway run --no-supervise
+   gateway.run: Connecting to nextcloud_talk...
+   gateway.run: ✓ nextcloud_talk connected
+   gateway.run: Gateway running with 1 platform(s)
+   Unsigned POST to the listener -> 401
+
+4. Signed webhooks for a text message:
+   allowed user  -> 200, "inbound message: platform=nextcloud_talk ... msg_len=5" (admitted; the turn
+                    then stops at "Hermes is not connected to any AI provider yet", expected on a
+                    clean home with no model)
+   other user    -> 200, "Unauthorized user: someone-else on nextcloud_talk"
+
+So NC_TALK_ALLOWED_USERS alone gates access, and the README steps are sufficient to get a connected
+gateway. Not covered here: the occ and reverse-proxy steps, which were done on the live server.

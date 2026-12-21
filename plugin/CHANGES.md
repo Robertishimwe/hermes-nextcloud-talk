@@ -21,7 +21,16 @@
 - A webhook naming another server in `X-Nextcloud-Talk-Backend` is rejected.
 - The plugin refuses to start when helper credentials would go over plain HTTP.
 - Messages from the helper account are ignored, so the bot never answers its own uploads.
-- Tests: shared harness, 119 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
+- Approval, clarify and confirmation cards now get their reactions on Talk 25. The bot endpoint returns
+  no message id, so each message carries a random `referenceId` and the helper looks the card up by it.
+- Voice notes from the agent in formats other than MP3 or WAV are converted with ffmpeg, so Talk shows
+  them as voice messages instead of plain audio files.
+- Reactions are checked with the gateway's allowlist callback (the one Hermes uses for button taps) and
+  fail closed. The plugin no longer imports private Hermes helpers.
+- New settings `NC_TALK_ALLOWED_USERS` and `NC_TALK_ALLOW_ALL_USERS`, a per-platform allowlist like the
+  built-in adapters have. `GATEWAY_ALLOWED_USERS` keeps working.
+- Tests: shared harness, 125 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
+  `bench/e2e_live.py` runs a live end-to-end suite against a real server.
 
 ## 0.2.1
 
