@@ -2,9 +2,12 @@
 native send_* methods, both through the helper account (see files.py)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+import shutil
+import tempfile
 
 from gateway.platforms.base import MessageEvent, MessageType, SendResult
 
@@ -20,6 +23,38 @@ _TEXT_EXTS = {".txt", ".md", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", "
               ".py", ".js", ".ts", ".sh", ".sql", ".html", ".css", ".rs", ".go", ".java", ".c", ".h"}
 INLINE_TEXT_LIMIT = 100 * 1024
 VOICE_PREFIX = "Talk recording from "
+# Talk drops the voice-message type for anything but these (Share/Listener.php).
+_TALK_VOICE_EXTS = {".mp3", ".wav"}
+_TRANSCODE_TIMEOUT = 60
+
+
+async def talk_voice_file(path):
+    """(path to share, temp dir to remove or None, still a voice message?).
+
+    Talk shows a voice message only for MP3 or WAV. Other audio (Hermes' TTS often
+    makes Opus/OGG) is converted to MP3 with ffmpeg; without ffmpeg it goes out as
+    an ordinary audio file."""
+    if os.path.splitext(path)[1].lower() in _TALK_VOICE_EXTS:
+        return path, None, True
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return path, None, False
+    tmp = tempfile.mkdtemp(prefix="nctalk-voice-")
+    out = os.path.join(tmp, os.path.splitext(os.path.basename(path))[0] + ".mp3")
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-i", path, "-vn", "-c:a", "libmp3lame", "-b:a", "64k", out,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        code = await asyncio.wait_for(proc.wait(), _TRANSCODE_TIMEOUT)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        code = -1
+    if code != 0 or not os.path.exists(out):
+        shutil.rmtree(tmp, ignore_errors=True)
+        logger.warning("[nextcloud-talk] Voice note could not be converted to MP3; sending it as audio")
+        return path, None, False
+    return out, tmp, True
 
 
 def render(message, parameters):
@@ -138,9 +173,16 @@ class MediaSendMixin:
 
     async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, metadata=None, **kwargs):
         base = super()
-        return await self._native_or_notice(
-            lambda: base.send_voice(chat_id, audio_path, caption, reply_to, metadata=metadata),
-            chat_id, audio_path, "voice", caption=caption, reply_to=reply_to, voice=True)
+        notice = lambda: base.send_voice(chat_id, audio_path, caption, reply_to, metadata=metadata)  # noqa: E731
+        if self._files is None:
+            return await notice()
+        path, tmp, voice = await talk_voice_file(audio_path)
+        try:
+            return await self._native_or_notice(notice, chat_id, path, "voice", caption=caption,
+                                                reply_to=reply_to, voice=voice)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **kwargs):
         base = super()

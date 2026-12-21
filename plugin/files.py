@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import BasicAuth, ClientError, ClientTimeout
 
-from .protocol import ocs_data, ocs_envelope, parse_xml
+from .protocol import ocs_data, ocs_envelope, parse_xml, positive_id
 
 TRANSFER_TIMEOUT = ClientTimeout(total=120, connect=5, sock_connect=5, sock_read=30)
 MAX_FILES_PER_MESSAGE = 10
@@ -131,6 +131,26 @@ class HelperFiles:
         for message in messages if isinstance(messages, list) else []:
             if isinstance(message, dict) and str(message.get("id")) == str(message_id):
                 return message
+        return None
+
+    async def find_by_reference(self, room, reference, attempts=3):
+        """Id of the bot message posted with ``reference`` in ``room``, or None."""
+        url = (f"{self._adapter._base_url}/ocs/v2.php/apps/spreed/api/v1/chat/{quote(room, safe='')}"
+               "?lookIntoFuture=0&limit=30&setReadMarker=0&format=json")
+        for attempt in range(attempts):
+            try:
+                async with self._session().get(url, headers=self._ocs_headers(), allow_redirects=False,
+                                               timeout=self._adapter._lookup_timeout) as response:
+                    if response.status == 200:
+                        messages = ocs_envelope(await self._adapter._read_json(response))
+                        for message in messages if isinstance(messages, list) else []:
+                            if (isinstance(message, dict) and message.get("referenceId") == reference
+                                    and message.get("actorType") == "bots"):
+                                return str(positive_id(message.get("id")))
+            except (*_NETWORK_ERRORS, ValueError, UnicodeError, RecursionError):
+                pass
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.3)
         return None
 
     async def message_files(self, room, message_id):

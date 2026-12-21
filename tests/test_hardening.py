@@ -405,7 +405,10 @@ class OfflineTests(Harness):
             self.assertEqual(result.message_id, "789")
             self.assertEqual(result.raw_response["delivery_state"], "confirmed")
         self.assertIs(adapter._session, session)
-        self.assertEqual(self.received[0][1], {"message": "hello ü\nworld", "replyTo": "123"})
+        body = dict(self.received[0][1])
+        self.assertRegex(body.pop("referenceId"), r"^[0-9a-f]{64}$")
+        self.assertEqual(body, {"message": "hello ü\nworld", "replyTo": "123"})
+        self.assertNotEqual(self.received[0][1]["referenceId"], self.received[1][1]["referenceId"])
 
     async def test_outbound_http_errors_no_sdk_retry_or_body_leak(self):
         adapter = await self.connected()

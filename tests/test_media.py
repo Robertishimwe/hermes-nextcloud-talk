@@ -1,7 +1,10 @@
 """Attachments: Talk file shares in, helper-account uploads out."""
 from harness import *  # noqa: F401,F403  (installs the sandbox first)
 from harness import Harness
+import shutil
 import struct
+import subprocess
+import tempfile
 import time
 import zlib
 from gateway.session_envelope import _media_clause, _native_metadata
@@ -472,11 +475,39 @@ class MediaTests(Harness):
         self.assertEqual(self.dav[share["path"].lstrip("/")], PNG)
         self.assertEqual(self.received, [])  # nothing through the bot endpoint
 
-    async def test_voice_is_shared_as_voice_message(self):
+    async def test_mp3_voice_is_shared_as_voice_message(self):
         adapter = await self.helper()
-        result = await adapter.send_voice("test-room", self.local_file("reply.ogg", b"OggS" + b"\0" * 40))
+        result = await adapter.send_voice("test-room", self.local_file("reply.mp3", b"ID3" + b"\0" * 40))
         self.assertTrue(result.success, result.error)
         self.assertEqual(json.loads(self.shares[-1]["talkMetaData"]), {"messageType": "voice-message"})
+        self.assertTrue(self.shares[-1]["path"].endswith("-reply.mp3"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    async def test_ogg_voice_is_converted_to_mp3_because_talk_drops_other_types(self):
+        adapter = await self.helper()
+        ogg = Path(SANDBOX.name) / "tts.ogg"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=0.3",
+                        "-c:a", "libopus", str(ogg)], check=True)
+        result = await adapter.send_voice("test-room", str(ogg))
+        self.assertTrue(result.success, result.error)
+        share = self.shares[-1]
+        self.assertEqual(json.loads(share["talkMetaData"]), {"messageType": "voice-message"})
+        self.assertTrue(share["path"].endswith("-tts.mp3"))
+        self.assertEqual(self.dav[share["path"].lstrip("/")][:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3"), True)
+        self.assertEqual(list(Path(tempfile.gettempdir()).glob("nctalk-voice-*")), [])
+
+    async def test_voice_without_ffmpeg_or_unconvertible_goes_out_as_audio(self):
+        adapter = await self.helper()
+        with patch("shutil.which", return_value=None):
+            result = await adapter.send_voice("test-room", self.local_file("a.ogg", b"OggS" + b"\0" * 40))
+        self.assertTrue(result.success, result.error)
+        self.assertNotIn("talkMetaData", self.shares[-1])
+        if shutil.which("ffmpeg"):
+            with self.assertLogs(mod.logger.name.rsplit(".", 1)[0], "WARNING"):
+                result = await adapter.send_voice("test-room", self.local_file("b.ogg", b"not audio"))
+            self.assertTrue(result.success, result.error)
+            self.assertNotIn("talkMetaData", self.shares[-1])
+            self.assertTrue(self.shares[-1]["path"].endswith("-b.ogg"))
 
     async def test_document_uses_given_name_and_video_works(self):
         adapter = await self.helper()

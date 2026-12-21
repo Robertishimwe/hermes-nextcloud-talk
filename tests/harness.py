@@ -27,7 +27,7 @@ SANDBOX = tempfile.TemporaryDirectory(prefix="isolated-", dir=ROOT / "tests")
 os.environ.clear()
 os.environ.update({"HOME": SANDBOX.name, "HERMES_HOME": SANDBOX.name,
                    "HERMES_GATEWAY_LOCK_DIR": str(Path(SANDBOX.name) / "locks"),
-                   "PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/bin:/bin"})
+                   "PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/local/bin:/usr/bin:/bin"})
 sys.dont_write_bytecode = True
 
 
@@ -134,6 +134,7 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.dav_delay = 0
         self.dav_chunked = False
         self.context = {}
+        self.posted = []  # what the fake chat lists for the helper, as Talk would
         self.search_hrefs = []
         self.search_status = 207
         self.put_status = 201
@@ -183,6 +184,8 @@ class Harness(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["OCS-APIRequest"], "true")
             self.assertNotIn("Authorization", request.headers)
             self.received.append((request.path, body))
+            self.posted.append({"id": 9000 + len(self.posted), "actorType": "bots", "message": body["message"],
+                                "referenceId": body.get("referenceId", "")})
             if self.response_delay:
                 await asyncio.sleep(self.response_delay)
             if self.response_raw is not None:
@@ -271,6 +274,11 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_route("*", "/ocs/v2.php/apps/spreed/api/v1/bot/{room}/reaction/{mid}", reaction)
         app.router.add_get("/ocs/v2.php/apps/spreed/api/v1/chat/{room}/{mid}/context", context)
+
+        async def chat(request):
+            helper_auth(request)
+            return web.json_response(ocs(self.posted[-30:][::-1]))
+        app.router.add_get("/ocs/v2.php/apps/spreed/api/v1/chat/{room}", chat)
         app.router.add_route("SEARCH", "/remote.php/dav/", search)
         app.router.add_route("*", "/remote.php/dav/files/{user}/{path:.*}", dav)
         app.router.add_post("/ocs/v2.php/apps/files_sharing/api/v1/shares", share)

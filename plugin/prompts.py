@@ -19,6 +19,8 @@ except ImportError:  # private Hermes helper; if it moves, nobody may answer by 
     async def _sender_may_use_bot(adapter, source):
         return False
 
+from gateway.platforms.base import SendResult
+
 from .protocol import positive_id, room_token
 
 logger = logging.getLogger(__name__)
@@ -95,6 +97,13 @@ class ReactionsMixin:
     async def _send_card(self, kind, chat_id, text, session_key, ref, choices, metadata=None, ttl=3600):
         """Post ``text`` and seed one reaction per choice (emoji -> answer)."""
         result = await self.send(chat_id, text, metadata=metadata)
+        if result.success and not result.message_id and self._reactions_on and self._files is not None:
+            reference = (result.raw_response or {}).get("reference_id")
+            found = await self._files.find_by_reference(chat_id, reference) if reference else None
+            if found:
+                result = SendResult(success=True, message_id=found, raw_response=result.raw_response)
+            else:
+                logger.warning("[nextcloud-talk] Card posted but not found; answer it by typing")
         if not (result.success and result.message_id and self._reactions_on):
             return result
         while len(self._prompts) >= PROMPT_LIMIT:

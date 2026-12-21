@@ -1,0 +1,24 @@
+{
+ "room": "xkq5uqdp",
+ "webhook": "http://127.0.0.1:8788/nextcloud-talk-webhook",
+ "passed": 0,
+ "total": 2,
+ "results": [
+  {
+   "check": "pairing",
+   "ok": false,
+   "checks": {
+    "ran without error": false
+   },
+   "error": "RuntimeError: POST /apps/files_sharing/api/v1/shares: {'status': 'failure', 'statuscode': 403, 'message': 'Path is already shared with this conversation'}"
+  },
+  {
+   "check": "video",
+   "ok": false,
+   "checks": {
+    "ran without error": false
+   },
+   "error": "RuntimeError: POST /apps/files_sharing/api/v1/shares: {'status': 'failure', 'statuscode': 403, 'message': 'Path is already shared with this conversation'}"
+  }
+ ]
+}

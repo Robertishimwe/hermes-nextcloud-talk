@@ -538,7 +538,10 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
             room = room_token(chat_id)
             if not isinstance(content, str) or not content.strip() or len(content) > 32000:
                 raise ValueError("Invalid message text")
-            body = {"message": content}
+            # Talk's bot endpoint answers 201 without the new message's id; the
+            # reference id lets the helper find it (cards need it for reactions).
+            reference = secrets.token_hex(32)
+            body = {"message": content, "referenceId": reference}
             if reply_to is not None:
                 body["replyTo"] = positive_id(reply_to)
             nonce = self._make_random()
@@ -564,7 +567,8 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
                     return self._failure("Nextcloud Talk delivery unconfirmed: invalid OCS acknowledgement",
                                          status=response.status)
                 return SendResult(success=True, message_id=message_id,
-                                  raw_response={"delivery_state": "confirmed", "http_status": response.status})
+                                  raw_response={"delivery_state": "confirmed", "http_status": response.status,
+                                                "reference_id": reference})
         except asyncio.TimeoutError:
             return self._failure("Nextcloud Talk delivery unconfirmed: request timed out")
         except ClientError:

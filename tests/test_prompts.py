@@ -196,10 +196,33 @@ class PromptTests(Harness):
 
     async def test_card_without_message_id_still_sends(self):
         adapter = await self.ready()
-        self.response_body = ocs([])  # NC 32 empty acknowledgement
+        self.response_body = ocs([])  # Talk's bot endpoint: 201 without the new id
         result = await adapter._send_exec_approval_prompt(card())
         self.assertTrue(result.success)
+        self.assertEqual(self.reactions, [])  # no helper, so no way to find the card
+
+    async def test_card_id_is_found_through_the_helper_by_reference(self):
+        # Live, Talk 25 never returns the id, so without this no card got its reactions.
+        adapter = await self.ready(api_user="helper", api_password="helper-pw")
+        self.response_body = ocs([])
+        self.posted.append({"id": 8000, "actorType": "bots", "message": "older", "referenceId": "x" * 64})
+        result = await adapter._send_exec_approval_prompt(card())
+        self.assertTrue(result.success)
+        card_id = str(self.posted[-1]["id"])
+        self.assertEqual(result.message_id, card_id)
+        self.assertEqual({r[2] for r in self.reactions}, {card_id})
+        self.assertEqual(len(self.reactions), 4)
+        self.assertIn(("test-room", card_id), adapter._prompts)
+
+    async def test_card_not_found_by_reference_falls_back_to_typing(self):
+        adapter = await self.ready(api_user="helper", api_password="helper-pw")
+        self.response_body = ocs([])
+        with patch.object(adapter._files, "find_by_reference", AsyncMock(return_value=None)), \
+             self.assertLogs(mod.logger.name.rsplit(".", 1)[0], "WARNING") as logs:
+            result = await adapter._send_exec_approval_prompt(card())
+        self.assertTrue(result.success)
         self.assertEqual(self.reactions, [])
+        self.assertIn("answer it by typing", "\n".join(logs.output))
 
     # -- clarify ---------------------------------------------------------------
     async def test_clarify_choices_by_number_reaction(self):
