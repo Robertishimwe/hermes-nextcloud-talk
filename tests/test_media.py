@@ -5,6 +5,7 @@ import struct
 import time
 import zlib
 from gateway.session_envelope import _media_clause, _native_metadata
+from nc_hardening.pairing import NO_MESSAGE_NOTE
 
 
 def png_bytes():
@@ -69,8 +70,7 @@ class MediaTests(Harness):
         self.assertEqual(event.message_type, MessageType.PHOTO)
         self.assertEqual(event.media_types, ["image/png"])
         self.assertEqual(Path(event.media_urls[0]).read_bytes(), PNG)
-        self.assertEqual(event.text, "")
-        self.assertIsNone(_media_clause(event))
+        self.assertEqual(event.text, NO_MESSAGE_NOTE)
         self.assertIsNotNone(_native_metadata(event))
         self.assertEqual(event.source.user_id, "human")
 
@@ -353,6 +353,110 @@ class MediaTests(Harness):
         self.place("test-room", "900", "Talk/cat.png", PNG)
         self.assertEqual((await self.deliver(adapter, share_payload([file_param()], name="message"))).status, 200)
         self.assertEqual(handoff.await_args.args[0].message_type, MessageType.PHOTO)
+
+    # -- pairing a captionless attachment with the next text -------------------
+    async def test_text_after_captionless_image_becomes_one_message(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        adapter.PAIR_WINDOW = 5
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.post(adapter, share_payload([file_param()], name="message"))
+        await asyncio.sleep(0.2)
+        handoff.assert_not_awaited()
+        response = await self.post(adapter, payload(text="is this my cat?", mid="901"), nonce="t" * 64)
+        self.assertEqual(response.status, 200)
+        await self.drain(adapter)
+        self.assertEqual(handoff.await_count, 1)
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.text, "is this my cat?")
+        self.assertEqual(event.message_type, MessageType.PHOTO)
+        self.assertEqual(event.message_id, "901")
+        self.assertEqual(Path(event.media_urls[0]).read_bytes(), PNG)
+
+    async def test_text_during_download_waits_for_the_image(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        self.dav_delay = 0.3
+        await self.post(adapter, share_payload([file_param()], name="message"))
+        await self.post(adapter, payload(text="look", mid="901"), nonce="t" * 64)
+        handoff.assert_not_awaited()
+        await self.drain(adapter)
+        self.assertEqual(handoff.await_count, 1)
+        self.assertEqual(handoff.await_args.args[0].text, "look")
+        self.assertEqual(len(handoff.await_args.args[0].media_urls), 1)
+
+    async def test_several_captionless_images_share_one_message(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        a = dict(file_param(file_id="1", name="a.png"), path="Talk/a.png")
+        b = dict(file_param(file_id="2", name="b.png"), path="Talk/b.png")
+        self.dav["Talk/a.png"] = self.dav["Talk/b.png"] = PNG
+        self.context[("test-room", "900")] = [{"id": 900, "messageParameters": {"file": a}}]
+        self.context[("test-room", "910")] = [{"id": 910, "messageParameters": {"file": b}}]
+        await self.post(adapter, share_payload([a], name="message"))
+        await self.post(adapter, share_payload([b], name="message", mid="910"), nonce="b" * 64)
+        await self.drain(adapter)
+        self.assertEqual(handoff.await_count, 1)
+        event = handoff.await_args.args[0]
+        self.assertEqual(len(event.media_urls), 2)
+        self.assertEqual(event.text, NO_MESSAGE_NOTE)
+
+    async def test_other_people_and_commands_do_not_pair(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        adapter.PAIR_WINDOW = 5
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.post(adapter, share_payload([file_param()], name="message"))
+        await asyncio.sleep(0.2)
+        await self.post(adapter, payload("users/someone", text="hi", mid="901"), nonce="s" * 64)
+        self.assertEqual(handoff.await_args.args[0].text, "hi")
+        await self.post(adapter, payload(text="/stop", mid="902"), nonce="c" * 64)
+        await self.drain(adapter)
+        texts = [call.args[0].text for call in handoff.await_args_list]
+        self.assertCountEqual(texts, ["hi", "/stop", NO_MESSAGE_NOTE])
+
+    async def test_failed_captionless_download_still_delivers_the_text(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        self.context[("test-room", "900")] = [{"id": 900, "messageParameters": {
+            "file": dict(file_param(), path="Talk/missing.png")}}]
+        self.dav_delay = 0.2
+        await self.post(adapter, share_payload([dict(file_param(), path="Talk/missing.png")], name="message"))
+        await self.post(adapter, payload(text="what about this", mid="901"), nonce="t" * 64)
+        await self.drain(adapter)
+        self.assertEqual(handoff.await_count, 1)
+        event = handoff.await_args.args[0]
+        self.assertEqual(event.message_id, "901")
+        self.assertIn("could not be downloaded", event.text)
+        self.assertTrue(event.text.endswith("what about this"))
+        self.assertEqual(event.media_urls, [])
+
+    async def test_oversized_captionless_file_says_so_and_asks(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        await self.deliver(adapter, share_payload([file_param(name="big.bin", size=2 * 1024 ** 3)], name="message"))
+        self.assertEqual(handoff.await_count, 1)
+        text = handoff.await_args.args[0].text
+        self.assertIn("larger than", text)
+        self.assertTrue(text.endswith(NO_MESSAGE_NOTE))
+
+    async def test_failed_admission_of_a_held_image_is_logged_not_raised(self):
+        adapter = await self.helper()
+        adapter.handle_message = AsyncMock(side_effect=RuntimeError("boom"))
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        with self.assertLogs(mod.logger.name.rsplit(".", 1)[0], "WARNING") as logs:
+            await self.deliver(adapter, share_payload([file_param()], name="message"))
+        self.assertIn("could not be admitted", "\n".join(logs.output))
+
+    async def test_captioned_image_is_not_held(self):
+        adapter = await self.helper()
+        handoff = self.admit(adapter)
+        adapter.PAIR_WINDOW = 5
+        self.place("test-room", "900", "Talk/cat.png", PNG)
+        await self.deliver(adapter, share_payload([file_param()], message="{file} my cat"))
+        self.assertEqual(handoff.await_count, 1)
+        self.assertNotIn(NO_MESSAGE_NOTE, handoff.await_args.args[0].text)
 
     async def test_image_file_is_uploaded_and_shared_with_caption(self):
         adapter = await self.helper()

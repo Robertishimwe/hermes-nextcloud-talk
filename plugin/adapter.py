@@ -28,6 +28,7 @@ from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageTyp
 
 from .files import HelperFiles, file_parameters
 from .media import MediaSendMixin, build_media_event, render
+from .pairing import PairingMixin
 from .prompts import ReactionsMixin
 from .protocol import ocs_data, origin, parse_xml, positive_id, published_age, room_token
 from .settings import boolean, setting
@@ -82,7 +83,7 @@ def note_ignored(reason, **facts):
     logger.info("[nextcloud-talk] Webhook ignored: %s %s", reason, detail)
 
 
-class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
+class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
     REPLAY_TTL = 300
     MAX_EVENT_AGE = 600
     MAX_CLOCK_SKEW = 120
@@ -135,6 +136,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         # Talk gives a webhook 5 s, so attachments are fetched after the 200.
         self._media_tasks = set()
         self._media_slots = asyncio.Semaphore(self.MEDIA_CONCURRENCY)
+        self._init_pairing()
 
     def holds_unadmitted_input(self):
         return bool(self._media_tasks)
@@ -282,10 +284,18 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
                 return web.Response(status=503, headers={"Retry-After": "1"})
             self._seen_nonces.put(nonce)
             self._seen_events.put(key)
+            if not text:  # before the task runs, so a text right behind it pairs
+                self._hold_start((room, uid))
             task = asyncio.create_task(self._admit_media(room, mid, text, uid, name, is_bot, files))
             self._media_tasks.add(task)
             task.add_done_callback(self._media_tasks.discard)
             return web.Response(status=200)
+        if (room, uid) in self._holds:
+            source = await self._source(room, uid, name, is_bot)
+            if self._hold_take_text((room, uid), mid, source, text):
+                self._seen_nonces.put(nonce)
+                self._seen_events.put(key)
+                return web.Response(status=200)
         self._pending_nonces.add(nonce)
         self._pending_events.add(key)
         event = None
@@ -326,6 +336,9 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
 
     async def _admit_media(self, room, mid, text, uid, name, is_bot, files):
         logger.info("[nextcloud-talk] File share received (%d file(s) in webhook)", len(files))
+        # Without a caption the attachment waits for the next text (see pairing.py).
+        # The hold itself was registered synchronously by the webhook handler.
+        key, held, event, source = (room, uid), not text, None, None
         try:
             async with self._media_slots:
                 if not files:
@@ -334,14 +347,20 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
                         logger.warning("[nextcloud-talk] File share without a readable file; ignored")
                         return
                 source = await self._source(room, uid, name, is_bot)
-                event = await build_media_event(self, source, room, mid, text, files)
-                await self.handle_message(event)
-            if getattr(event, "_gateway_accepted", None) is False:
+                captioned = await build_media_event(self, source, room, mid, text, files)
+                if held and not text:
+                    event = captioned
+                    return
+                await self.handle_message(captioned)
+            if getattr(captioned, "_gateway_accepted", None) is False:
                 logger.warning("[nextcloud-talk] Gateway refused a message with attachments")
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning("[nextcloud-talk] Message with attachments could not be admitted")
+        finally:
+            if held:
+                self._hold_done(key, event, source, mid)
 
     async def _dispatch_inline_reply(self, event, **kwargs):
         # Current SDK's busy /new, /stop, /approve and clarify bypass paths
@@ -481,6 +500,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        self._holds.clear()
         runner, session = self._runner, self._session
         self._runner = self._site = self._session = None
         try:

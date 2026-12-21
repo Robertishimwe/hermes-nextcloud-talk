@@ -10,13 +10,18 @@
 - 👀 while the agent works, then ✅ or ❌.
 - Exec approvals, clarify choices and slash confirmations answered with reactions. New setting
   `NC_TALK_REACTIONS`.
+- An attachment sent without a caption waits 5 seconds for the sender's next text in the same room;
+  both reach the agent as one message. With no text it goes on with a note asking the agent to infer
+  the intent from the conversation, instead of Hermes' default "What do you see in this image?".
+- Captionless file shares from Talk 25, sent as a system message named `message`, are no longer dropped.
+- Each signed webhook that is accepted but not passed on is logged with its type and the reason.
 - Mentions render as `@name` instead of `{mention-user1}`.
 - Webhooks signed more than 10 minutes ago, or more than 2 minutes in the future, are dropped
   (Nextcloud 34+ sends the timestamp).
 - A webhook naming another server in `X-Nextcloud-Talk-Backend` is rejected.
 - The plugin refuses to start when helper credentials would go over plain HTTP.
 - Messages from the helper account are ignored, so the bot never answers its own uploads.
-- Tests: shared harness, 106 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
+- Tests: shared harness, 119 offline tests, a log-leak test and a fix for the flaky sandbox cleanup.
 
 ## 0.2.1
 

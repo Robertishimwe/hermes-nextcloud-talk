@@ -160,6 +160,7 @@ class Harness(unittest.IsolatedAsyncioTestCase):
                   "webhook_host": "127.0.0.1", "webhook_port": 0}
         values.update(extra)
         adapter = mod.NextcloudTalkAdapter(PlatformConfig(extra=values))
+        adapter.PAIR_WINDOW = 0.05  # tests that need the real window set it themselves
         self.adapters.append(adapter)
         return adapter
 
