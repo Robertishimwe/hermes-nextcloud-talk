@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import BasicAuth, ClientError, ClientTimeout
 
-from .protocol import ocs_data, ocs_envelope, parse_xml, positive_id
+from .protocol import ocs_data, ocs_envelope, parse_xml, positive_id, read_ocs
 
 TRANSFER_TIMEOUT = ClientTimeout(total=120, connect=5, sock_connect=5, sock_read=30)
 MAX_FILES_PER_MESSAGE = 10
@@ -127,7 +127,7 @@ class HelperFiles:
                                        timeout=self._adapter._lookup_timeout) as response:
             if response.status != 200:
                 return None
-            messages = ocs_envelope(await self._adapter._read_json(response))
+            messages = ocs_envelope(await read_ocs(response, self._adapter.MAX_BODY_BYTES))
         for message in messages if isinstance(messages, list) else []:
             if isinstance(message, dict) and str(message.get("id")) == str(message_id):
                 return message
@@ -142,7 +142,7 @@ class HelperFiles:
                 async with self._session().get(url, headers=self._ocs_headers(), allow_redirects=False,
                                                timeout=self._adapter._lookup_timeout) as response:
                     if response.status == 200:
-                        messages = ocs_envelope(await self._adapter._read_json(response))
+                        messages = ocs_envelope(await read_ocs(response, self._adapter.MAX_BODY_BYTES))
                         for message in messages if isinstance(messages, list) else []:
                             if (isinstance(message, dict) and message.get("referenceId") == reference
                                     and message.get("actorType") == "bots"):
@@ -287,7 +287,7 @@ class HelperFiles:
             async with self._session().post(url, data=form, headers=self._ocs_headers(),
                                             allow_redirects=False) as response:
                 status = response.status
-                payload = await self._adapter._read_json(response) if status == 200 else None
+                payload = await read_ocs(response, self._adapter.MAX_BODY_BYTES) if status == 200 else None
         except _NETWORK_ERRORS as exc:
             raise Unconfirmed("share unconfirmed") from exc  # it may exist: keep the file
         except (ValueError, UnicodeError, RecursionError) as exc:

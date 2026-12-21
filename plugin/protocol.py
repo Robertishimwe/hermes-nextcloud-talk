@@ -1,6 +1,7 @@
 """Talk and OCS wire format: identifiers, envelopes, timestamps, XML."""
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -76,3 +77,40 @@ def parse_xml(data):
         return ET.fromstring(data, parser=ET.XMLParser(target=NoDTD()))
     except ET.ParseError as exc:
         raise ValueError("Malformed XML") from exc
+
+
+def _xml_fields(element):
+    result = {}
+    if element.text and element.text.strip():
+        raise ValueError("Invalid OCS XML data")
+    for child in element:
+        if child.tag in result:
+            raise ValueError("Duplicate OCS XML field")
+        if child.tag in {"status", "statuscode", "id", "type"} and len(child):
+            raise ValueError("Invalid OCS XML scalar")
+        result[child.tag] = child.text
+    return result
+
+
+async def read_ocs(response, limit):
+    """An OCS response body, JSON or XML, read up to ``limit`` bytes."""
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        body.extend(chunk)
+        if len(body) > limit:
+            raise ValueError("OCS response too large")
+    if "xml" not in response.headers.get("Content-Type", "").lower():
+        return json.loads(body)
+    # NC 32 can return XML despite Accept: application/json. Reject DTDs at
+    # the parser (also covers UTF-16), never expand entities.
+    root = parse_xml(body)
+    if root.tag != "ocs" or len(root.findall("meta")) != 1 or len(root.findall("data")) != 1:
+        raise ValueError("Invalid OCS XML envelope")
+    meta = _xml_fields(root.find("meta"))
+    data = _xml_fields(root.find("data"))
+    # XML scalars are strings, unlike JSON room metadata.
+    if "type" in data:
+        if data["type"] not in {"1", "2", "3", "4", "5", "6"}:
+            raise ValueError("Invalid XML room type")
+        data["type"] = int(data["type"])
+    return {"ocs": {"meta": meta, "data": data}}

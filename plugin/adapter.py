@@ -17,12 +17,7 @@ import time
 from urllib.parse import quote, urlsplit
 from weakref import WeakValueDictionary
 
-from aiohttp import BasicAuth, ClientError, ClientSession, ClientTimeout, TCPConnector, web
-try:
-    from aiohttp import encode_basic_auth
-except ImportError:  # aiohttp 3.9-era compatibility
-    def encode_basic_auth(login, password):
-        return BasicAuth(login, password).encode()
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 
@@ -30,7 +25,7 @@ from .files import HelperFiles, file_parameters
 from .media import MediaSendMixin, build_media_event, render
 from .pairing import PairingMixin
 from .prompts import ReactionsMixin
-from .protocol import ocs_data, origin, parse_xml, positive_id, published_age, room_token
+from .protocol import ocs_data, origin, positive_id, published_age, read_ocs, room_token
 from .settings import boolean, setting
 
 logger = logging.getLogger(__name__)
@@ -265,10 +260,10 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
             self._accept_reaction(room, mid, message.emoji, uid, name, actor_id)
             return web.Response(status=200)
         key = (room, mid)  # caches belong to exactly one adapter/bot identity
+        seen = self._seen_events.get(key)
         # The helper account posts our outbound files; answering them would loop.
-        if (self._seen_events.get(key) or (is_bot and self._ignore_bots)
-                or actor_id == self._helper_actor):
-            note_ignored("duplicate event" if self._seen_events.get(key) else
+        if seen or (is_bot and self._ignore_bots) or actor_id == self._helper_actor:
+            note_ignored("duplicate event" if seen else
                          "helper account" if actor_id == self._helper_actor else "bot author",
                          type=message.kind, files=len(files))
             self._seen_nonces.put(nonce)
@@ -369,48 +364,12 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
         await super()._dispatch_inline_reply(event, **kwargs)
         event._gateway_accepted = True
 
-    async def _read_json(self, response):
-        data = bytearray()
-        async for chunk in response.content.iter_chunked(65536):
-            data.extend(chunk)
-            if len(data) > self.MAX_BODY_BYTES:
-                raise ValueError("OCS response too large")
-        content_type = response.headers.get("Content-Type", "").lower()
-        if "xml" in content_type:
-            # NC 32 can return XML despite Accept: application/json. Reject
-            # DTDs at the parser (also covers UTF-16), never expand entities.
-            root = parse_xml(data)
-            if root.tag != "ocs" or len(root.findall("meta")) != 1 or len(root.findall("data")) != 1:
-                raise ValueError("Invalid OCS XML envelope")
-
-            def fields(element):
-                result = {}
-                if element.text and element.text.strip():
-                    raise ValueError("Invalid OCS XML data")
-                for child in element:
-                    if child.tag in result:
-                        raise ValueError("Duplicate OCS XML field")
-                    if child.tag in {"status", "statuscode", "id", "type"} and len(child):
-                        raise ValueError("Invalid OCS XML scalar")
-                    result[child.tag] = child.text
-                return result
-
-            meta = fields(root.find("meta"))
-            ocs_data = fields(root.find("data"))
-            # XML scalars are strings, unlike JSON room metadata.
-            if "type" in ocs_data:
-                if ocs_data["type"] not in {"1", "2", "3", "4", "5", "6"}:
-                    raise ValueError("Invalid XML room type")
-                ocs_data["type"] = int(ocs_data["type"])
-            return {"ocs": {"meta": meta, "data": ocs_data}}
-        return json.loads(data)
-
     async def _get_room_type(self, room):
         room = room_token(room)
         cached = self._room_type_cache.get(room)
         if cached is not None:
             return cached
-        if not (self._api_user and self._api_pass and self._session and not self._session.closed):
+        if not (self._files and self._session and not self._session.closed):
             return 2
         # Serialize lookups so bursts do not defeat global credential-failure
         # backoff; a second room must not immediately repeat a 401/timeout.
@@ -422,13 +381,11 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
                 return 2
             try:
                 url = f"{self._base_url}/ocs/v2.php/apps/spreed/api/v4/room/{quote(room, safe='')}"
-                async with self._session.get(url,
-                        headers={"OCS-APIRequest": "true", "Accept": "application/json",
-                                 "Authorization": encode_basic_auth(self._api_user, self._api_pass)},
-                        timeout=self._lookup_timeout, allow_redirects=False) as response:
+                async with self._session.get(url, headers=self._files._ocs_headers(),
+                                             timeout=self._lookup_timeout, allow_redirects=False) as response:
                     if response.status != 200:
                         raise ValueError("Room lookup refused")
-                    room_type = ocs_data(await self._read_json(response)).get("type")
+                    room_type = ocs_data(await read_ocs(response, self.MAX_BODY_BYTES)).get("type")
                     if type(room_type) is not int or room_type not in {1, 2, 3, 4, 5, 6}:
                         raise ValueError("Invalid room type")
                 self._room_type_cache.put(room, room_type)
@@ -558,7 +515,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
                     state = "rejected" if 400 <= response.status < 500 else "unknown"
                     return self._failure(f"Nextcloud Talk HTTP {response.status}", state, response.status)
                 try:
-                    payload = await self._read_json(response)
+                    payload = await read_ocs(response, self.MAX_BODY_BYTES)
                     ocs_d = ocs_data(payload)
                     # An explicit empty acknowledgement has no ID. Never invent
                     # one, nor accept malformed nonempty data as an empty ack.

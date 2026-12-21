@@ -607,7 +607,8 @@ class OfflineTests(Harness):
         adapter = await self.connected()
         self.assertEqual(await adapter._get_room_type("room-one"), 2)
         self.assertEqual(self.lookups, 0)
-        adapter._api_user, adapter._api_pass = "offline-user", "offline-password"
+        adapter._files = mod.HelperFiles(adapter, "offline-user", "offline-password",
+                                         upload_folder="", max_bytes=1)
         self.lookup_delay = 0.02
         self.assertEqual(await asyncio.gather(*(adapter._get_room_type("room-one") for _ in range(5))), [1] * 5)
         self.assertEqual(self.lookups, 1)
