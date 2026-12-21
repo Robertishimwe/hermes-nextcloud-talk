@@ -377,8 +377,9 @@ def c_outbound(run):
         types = {r["file"]["name"]: r["messageType"] for r in d["replies"] if r.get("file")}
         return {"image shared": any(n.endswith(".png") for n in files),
                 "document shared": any(n.endswith(".pdf") for n in files),
-                "voice shared": any(n.endswith(".ogg") for n in files),
-                "voice as voice-message": any(n.endswith(".ogg") and v == "voice-message" for n, v in types.items()),
+                # The plugin converts the OGG to MP3: Talk shows only MP3/WAV as voice messages.
+                "voice shared": any(n.endswith((".ogg", ".mp3")) for n in files),
+                "voice as voice-message": any(v == "voice-message" for v in types.values()),
                 "video shared": any(n.endswith(".mp4") for n in files)}
     run.ask("B6 agent sends image, document, voice and video natively", [("text", prompt)], expect, timeout=360)
 
