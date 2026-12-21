@@ -42,7 +42,15 @@ no other way to post a file.
 2. Create the helper account, for example `hermes-files`, and an app password for it. Add the helper to
    every conversation where you want attachments.
 
-3. Copy the `plugin/` folder to `~/.hermes/plugins/nextcloud-talk/` and set the environment:
+3. Install the plugin and set the environment:
+
+   ```
+   hermes plugins install Robertishimwe/hermes-nextcloud-talk#plugin --enable
+   ```
+
+   The `#plugin` part matters: the plugin lives in the `plugin/` folder of this repository. Copying that
+   folder to `~/.hermes/plugins/nextcloud-talk/` by hand also works, but then `hermes plugins update`
+   can't track it.
 
    ```
    NC_TALK_BASE_URL=https://cloud.example.com
