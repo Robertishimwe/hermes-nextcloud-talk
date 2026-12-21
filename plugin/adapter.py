@@ -75,6 +75,13 @@ def note_drop(reason):
         logger.warning("[nextcloud-talk] Webhook dropped: %s", reason)
 
 
+def note_ignored(reason, **facts):
+    """Log each signed webhook we accept but do not hand to the agent. Facts are
+    event types and names only, never message text, ids or actors."""
+    detail = " ".join(f"{k}={v!r}" for k, v in facts.items())
+    logger.info("[nextcloud-talk] Webhook ignored: %s %s", reason, detail)
+
+
 class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
     REPLAY_TTL = 300
     MAX_EVENT_AGE = 600
@@ -159,6 +166,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
             raise ValueError("Invalid event")
         kind = payload["type"]
         if kind not in {"Create", "Activity", "Like"}:
+            note_ignored("event type not handled", type=kind[:32])
             return None
         # The timestamp is inside the signed body, so a captured request cannot
         # be replayed once the nonce and event caches have forgotten it.
@@ -173,6 +181,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         if not isinstance(obj.get("type", "Note"), str):
             raise ValueError("Invalid object type")
         if obj.get("type", "Note") != "Note":
+            note_ignored("object is not a Note", type=kind, object_type=obj["type"][:32])
             return None
         actor_id = actor.get("id")
         if not isinstance(actor_id, str) or not 1 <= len(actor_id) <= 512 or any(ord(c) < 32 for c in actor_id):
@@ -204,9 +213,12 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
             # System messages: only file shares (unnamed before Talk 23) matter.
             # Without files, Talk lost the file while rendering the webhook; the helper looks it up.
             if obj.get("name") != "file_shared" and not (obj.get("name") == "" and files):
+                note_ignored("system message", name=str(obj.get("name"))[:64], files=len(files))
                 return None
         text = render(content["message"], content.get("parameters"))
         if not text and not files:
+            note_ignored("empty message without files", type=kind, name=str(obj.get("name"))[:64],
+                         parameters=len(content.get("parameters") or {}))
             return None
         return Inbound(kind, room, message_id, text, user_id, actor_name, is_bot, actor_id, files, None)
 
@@ -238,6 +250,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
             return web.Response(status=400)
         # No replay-state reads/mutations until after authentication/schema checks.
         if self._seen_nonces.get(nonce):
+            note_ignored("repeated nonce")
             return web.Response(status=200)
         if message is None:
             self._seen_nonces.put(nonce)
@@ -251,6 +264,9 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         # The helper account posts our outbound files; answering them would loop.
         if (self._seen_events.get(key) or (is_bot and self._ignore_bots)
                 or actor_id == self._helper_actor):
+            note_ignored("duplicate event" if self._seen_events.get(key) else
+                         "helper account" if actor_id == self._helper_actor else "bot author",
+                         type=message.kind, files=len(files))
             self._seen_nonces.put(nonce)
             self._seen_events.put(key)
             return web.Response(status=200)

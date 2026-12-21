@@ -218,6 +218,27 @@ class OfflineTests(Harness):
         await self.post(adapter, payload("users/hermes-files-2", mid="601"), nonce="e" * 64)
         self.assertEqual(handoff.await_count, 1)
 
+    async def test_every_ignored_webhook_says_why_without_content(self):
+        adapter = self.make()
+        handoff = self.admit(adapter)
+        system = payload(text="secret words")
+        system["type"], system["object"]["name"] = "Activity", "call_started"
+        empty = payload(text="", mid="801")
+        other = payload(mid="802")
+        other["type"] = "Delete"
+        bot = payload("bots/other", mid="803", actor_type="Application")
+        with self.assertLogs(mod.logger, "INFO") as logs:
+            for i, value in enumerate((system, empty, other, bot)):
+                self.assertEqual((await self.post(adapter, value, nonce=str(i) * 64)).status, 200)
+            await self.post(adapter, bot, nonce="3" * 64)
+        text = "\n".join(logs.output)
+        for reason in ("system message", "'call_started'", "empty message without files",
+                       "event type not handled", "bot author", "repeated nonce"):
+            self.assertIn(reason, text)
+        self.assertNotIn("secret words", text)
+        self.assertNotIn("test-room", text)
+        handoff.assert_not_awaited()
+
     async def test_logs_never_contain_secrets_or_message_bodies(self):
         import logging
         records = []
