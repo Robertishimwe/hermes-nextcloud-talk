@@ -36,4 +36,5 @@ def register(ctx):
         cron_deliver_env_var="NC_TALK_HOME_ROOM", max_message_length=32000,
         platform_hint="You are chatting via Nextcloud Talk. Markdown is supported. Prefer concise responses.",
         emoji="☁️",
+        allowed_users_env="NC_TALK_ALLOWED_USERS", allow_all_env="NC_TALK_ALLOW_ALL_USERS",
     )

@@ -49,3 +49,9 @@ optional_env:
   - name: NC_TALK_HOME_ROOM
     description: Default room token for cron delivery
     password: false
+  - name: NC_TALK_ALLOWED_USERS
+    description: "Comma-separated Nextcloud user ids allowed to use the agent"
+    password: false
+  - name: NC_TALK_ALLOW_ALL_USERS
+    description: "Let every member of the bot's conversations use the agent (default: false)"
+    password: false

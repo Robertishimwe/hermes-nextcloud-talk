@@ -765,6 +765,9 @@ class OfflineTests(Harness):
         plugin.register(ctx)
         self.assertIs(ctx.values["adapter_factory"], mod.NextcloudTalkAdapter)
         self.assertEqual(ctx.values["name"], "nextcloud_talk")
+        # A per-platform allowlist, like the built-in adapters have
+        self.assertEqual(ctx.values["allowed_users_env"], "NC_TALK_ALLOWED_USERS")
+        self.assertEqual(ctx.values["allow_all_env"], "NC_TALK_ALLOW_ALL_USERS")
         with patch.dict(os.environ, {"NC_TALK_BASE_URL": "http://127.0.0.1:3",
                                      "NC_TALK_BOT_SECRET": SECRET,
                                      "NC_TALK_WEBHOOK_PORT": "12345", "NC_TALK_HOME_ROOM": "home-room",
