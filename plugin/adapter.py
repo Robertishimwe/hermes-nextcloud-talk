@@ -64,6 +64,17 @@ class _TTLCache:
 Inbound = namedtuple("Inbound", "kind room message_id text user_id name is_bot actor_id files emoji")
 
 
+_drop_logged = {}
+
+
+def note_drop(reason):
+    """Say once per reason and minute why a webhook was dropped, so floods stay quiet."""
+    now = time.monotonic()
+    if now - _drop_logged.get(reason, -60.0) >= 60.0:
+        _drop_logged[reason] = now
+        logger.warning("[nextcloud-talk] Webhook dropped: %s", reason)
+
+
 class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
     REPLAY_TTL = 300
     MAX_EVENT_AGE = 600
@@ -154,6 +165,7 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         if payload.get("published") is not None:
             age = published_age(payload["published"])
             if age > NextcloudTalkAdapter.MAX_EVENT_AGE or age < -NextcloudTalkAdapter.MAX_CLOCK_SKEW:
+                note_drop("signed timestamp outside the accepted window (check the server clocks)")
                 return None
         actor, target, obj = (payload.get(k) for k in ("actor", "target", "object"))
         if not all(isinstance(v, dict) for v in (actor, target, obj)):
@@ -203,17 +215,21 @@ class NextcloudTalkAdapter(ReactionsMixin, MediaSendMixin, BasePlatformAdapter):
         # Reject duplicate security headers instead of selecting an arbitrary one.
         for header in ("X-Nextcloud-Talk-Random", "X-Nextcloud-Talk-Signature"):
             if len(request.headers.getall(header, [])) != 1:
+                note_drop("missing or repeated signature headers")
                 return web.Response(status=401)
         backends = request.headers.getall("X-Nextcloud-Talk-Backend", [])
         try:
             if len(backends) > 1 or (backends and origin(backends[0]) != origin(self._base_url)):
+                note_drop("X-Nextcloud-Talk-Backend names another server")
                 return web.Response(status=401)
         except ValueError:
+            note_drop("unreadable X-Nextcloud-Talk-Backend")
             return web.Response(status=401)
         nonce = request.headers["X-Nextcloud-Talk-Random"]
         signature = request.headers["X-Nextcloud-Talk-Signature"]
         raw_body = await request.read()  # aiohttp's application size limit applies.
         if not self._verify_inbound(nonce, raw_body, signature):
+            note_drop("bad signature")
             return web.Response(status=401)
         try:
             message = self._parse_message(raw_body)

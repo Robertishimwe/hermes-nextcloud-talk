@@ -161,6 +161,20 @@ class OfflineTests(Harness):
             self.assertEqual((await self.post(adapter, p, nonce=str(index) * 64)).status, 200)
             self.assertEqual(handoff.await_count - before, int(admitted), when)
 
+    async def test_dropped_webhooks_say_why_once_a_minute(self):
+        from datetime import datetime, timedelta, timezone
+        adapter = self.make()
+        mod._drop_logged.clear()
+        stale = payload(mid="320")
+        stale["published"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+        with self.assertLogs(mod.logger, "WARNING") as logs:
+            await self.post(adapter, stale, nonce="s" * 64)
+            await self.post(adapter, payload(mid="321"), nonce="t" * 64, signature="0" * 64)
+            await self.post(adapter, payload(mid="322"), nonce="u" * 64, signature="0" * 64)
+        self.assertEqual(len(logs.output), 2, logs.output)
+        self.assertIn("timestamp outside", logs.output[0])
+        self.assertIn("bad signature", logs.output[1])
+
     async def test_malformed_published_is_rejected(self):
         adapter = self.make()
         handoff = self.admit(adapter)
