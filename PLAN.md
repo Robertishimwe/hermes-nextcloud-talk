@@ -66,6 +66,35 @@ live run on the real server in a separate test conversation.
 Back up the installed plugin, install the new one, restart the gateway at an agreed time, run the live
 checks. Rollback is restoring the backup and restarting.
 
+### 7. A private Hermes conversation per allowed user (0.4.0)
+
+Talk bots can't be one side of a one-to-one chat, and setting a conversation up by hand (create it,
+enable the bot, add the helper) is more than most people will do. The helper account does it instead.
+
+- When an allowed user asks for it, for example `/hermes-room` in any conversation with the bot, the
+  helper creates a conversation named "Hermes", invites the user, enables the bot in it and stays in
+  it for attachments. The user ends up with a ready private chat, still on signed bot webhooks.
+- Only users the gateway allowlist admits get a room. Anyone else gets a short refusal. Hermes has one
+  owner, so the default is the owner alone.
+- Asking again returns the existing room instead of making a second one.
+- Needs the helper to be allowed to create conversations and to be a moderator of them (the creator
+  is), and bot enabling by moderators (Talk 17.1+).
+
+### 8. Publishing in the Hermes plugin catalog
+
+- `hermes plugins validate plugin/` passes. Its one warning: two private Hermes imports in
+  `prompts.py` (`gateway.platforms.helpers._sender_may_use_bot`,
+  `gateway.platforms.base_exec_approval.approval_timeout_seconds`). Replace each with a documented
+  plugin API, or open a Hermes issue asking for that API and keep a fallback.
+- Install from the repo is `hermes plugins install Robertishimwe/hermes-nextcloud-talk#plugin`
+  (checked into a scratch Hermes home). Move the live install to it so `hermes plugins update` works.
+- Submit only after sections A to G are done.
+
+Not planned: a Nextcloud App Store listing. The store takes PHP apps that run inside Nextcloud; this
+runs in Hermes. A companion Nextcloud app (bot registration without `occ`, a "Chat with Hermes"
+button) is a separate project, worth it only once the plugin has users. A "Hermes as a regular user"
+mode, for setups with no public webhook URL, may come later as an option, not as the default.
+
 ## Definition of done
 
 A box is checked only with proof saved under `evidence/`: command output, a log line or a Talk
@@ -122,6 +151,15 @@ and p99 under 100 ms at 50 concurrent. Not changed until agreed.
 - [ ] F3 Full code review done; every finding fixed or declined with a written reason.
 - [x] F4 No file over 600 lines; transport, protocol, files, media and reactions in separate modules.
 - [ ] F5 README and CHANGES in plain language; setup steps verified by following them.
+
+### H. Private conversations and catalog
+- [ ] H1 `/hermes-room` from an allowed user creates one "Hermes" conversation with the user, the bot
+      and the helper; asking again returns the same room. (live)
+- [ ] H2 A user outside the allowlist gets a refusal and no room. (offline and live, second account)
+- [ ] H3 `hermes plugins validate plugin/` passes with no warnings.
+- [ ] H4 A fresh `hermes plugins install …#plugin` on a clean Hermes home works by following the README.
+- [ ] H5 The live install is tracked (`hermes plugins show` lists the repo as its source) and
+      `hermes plugins check-updates` sees new commits.
 
 ### G. Deployment
 - [ ] G1 Backup of the installed plugin exists and a rollback was rehearsed once.
