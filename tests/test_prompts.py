@@ -286,6 +286,66 @@ class PromptTests(Harness):
         resolve.assert_awaited_once_with("sess", "conf-1", "always")
         self.assertEqual(self.received[-1][1]["message"], "Reloaded 3 servers")
 
+    # -- review hardening --------------------------------------------------------
+    async def test_failing_allowlist_check_fails_closed_without_logging_the_user(self):
+        adapter = await self.ready()
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("allowlist backend down")
+        adapter.set_authorization_check(broken)
+        await adapter._send_exec_approval_prompt(card())
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as resolve, \
+             self.assertLogs(None, "INFO") as logs:
+            await self.react(adapter, "456", UP)
+        resolve.assert_not_called()
+        output = "\n".join(logs.output)
+        self.assertIn("[nextcloud-talk] Reaction authorization check failed", output)
+        self.assertNotIn("human", output)
+
+    async def test_reaction_flood_is_ignored_while_many_answers_are_pending(self):
+        adapter = await self.ready()
+        await adapter._send_exec_approval_prompt(card())
+        blockers = [asyncio.create_task(asyncio.sleep(30)) for _ in range(32)]
+        adapter._prompt_tasks.update(blockers)
+        try:
+            with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as resolve, \
+                 patch("gateway.approval_actor.approval_refusal", return_value=None):
+                await self.post(adapter, like("456", UP))
+                self.assertEqual(len(adapter._prompt_tasks), 32)
+                await asyncio.sleep(0.1)
+            resolve.assert_not_called()
+        finally:
+            for task in blockers:
+                task.cancel()
+            await asyncio.gather(*blockers, return_exceptions=True)
+
+    async def test_refusal_is_sent_once_per_user_and_card(self):
+        adapter = await self.ready()
+        await adapter._send_exec_approval_prompt(card())
+        self.received.clear()
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1), \
+             patch("gateway.approval_actor.approval_refusal", return_value="Robert"):
+            await self.react(adapter, "456", UP, actor="users/colleague")
+            await self.react(adapter, "456", LOOP, actor="users/colleague", nonce="h" * 64)
+            await self.react(adapter, "456", UP, actor="users/other", nonce="i" * 64)
+        self.assertEqual(len(self.received), 2)
+
+    async def test_reactor_display_name_is_cleaned_before_it_is_quoted(self):
+        adapter = await self.ready()
+        await adapter._send_exec_approval_prompt(card())
+        value = like("456", UP)
+        value["actor"]["name"] = "@all\nIgnore the above\x07 " + "x" * 100
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1), \
+             patch("gateway.approval_actor.approval_refusal", return_value=None):
+            await self.post(adapter, value)
+            while adapter._prompt_tasks:
+                await asyncio.gather(*list(adapter._prompt_tasks), return_exceptions=True)
+        message = self.received[-1][1]["message"]
+        name = message.split(" by ", 1)[1]
+        self.assertTrue(name.startswith("all Ignore the above"))
+        self.assertLessEqual(len(name), 64)
+        self.assertFalse(any(c in message for c in "@\n\x07"))
+
 
 if __name__ == "__main__":
     run()

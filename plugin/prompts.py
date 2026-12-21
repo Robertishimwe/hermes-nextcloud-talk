@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -26,9 +27,18 @@ APPROVAL_LEGEND = {"once": "run it once", "session": "allow for this session",
 CONFIRM_EMOJI = {"once": "\U0001f44d", "always": "\u267e\ufe0f", "cancel": "\U0001f44e"}
 KEYCAPS = [f"{n}\ufe0f\u20e3" for n in range(1, 10)] + ["\U0001f51f"]
 PROMPT_LIMIT = 256
+MAX_PENDING_ANSWERS = 32
 # How long a card listens for reactions. Hermes decides whether an answer is still valid
 # (a late tap gets "expired"), so this only bounds memory; it is not the approval timeout.
 CARD_TTL = 24 * 3600
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def display_name(name):
+    """A reactor's display name safe to quote in a reply: no mentions, no line
+    breaks or control characters, at most 64 characters."""
+    cleaned = " ".join(_CONTROL.sub(" ", str(name or "")).replace("@", "").split())
+    return cleaned[:64].strip() or "someone"
 
 
 def emoji_key(emoji):
@@ -47,6 +57,7 @@ class _Prompt:
     seeded: list                   # emoji the bot added, removed once answered
     expires_at: float
     resolved: bool = field(default=False)
+    refused: set = field(default_factory=set)  # user ids already told they may not answer
 
 
 class ReactionsMixin:
@@ -147,9 +158,9 @@ class ReactionsMixin:
         if prompt is None or prompt.resolved or actor_id.startswith("bots/"):
             return
         answer = prompt.choices.get(emoji_key(emoji))
-        if answer is None:
+        if answer is None or len(self._prompt_tasks) >= MAX_PENDING_ANSWERS:
             return
-        task = asyncio.create_task(self._answer(prompt, answer, user_id, name))
+        task = asyncio.create_task(self._answer(prompt, answer, user_id, display_name(name)))
         self._prompt_tasks.add(task)
         task.add_done_callback(self._prompt_tasks.discard)
 
@@ -170,9 +181,16 @@ class ReactionsMixin:
     def _may_answer(self, source):
         """The gateway's allowlist verdict, the same check Hermes uses for button taps.
 
-        Fails closed: no check registered, or an unknown verdict, means no answer."""
-        verdict = self._is_sender_authorized(source.user_id, source.chat_type, source.chat_id)
-        return verdict is True
+        Fails closed: no check registered, an error or an unknown verdict means no answer.
+        Called directly, because the base class logs the user id when the check fails."""
+        check = self._authorization_check
+        if check is None or not source.user_id:
+            return False
+        try:
+            return check(source.user_id, source.chat_type, source.chat_id) is True
+        except Exception:
+            logger.warning("[nextcloud-talk] Reaction authorization check failed")
+            return False
 
     def _close(self, prompt):
         prompt.resolved = True
@@ -185,7 +203,10 @@ class ReactionsMixin:
         if reply:
             await self.send(prompt.chat_id, reply, reply_to=prompt.message_id)
 
-    async def _refused(self, prompt, requester):
+    async def _refused(self, prompt, requester, user_id):
+        if user_id in prompt.refused:  # tell each person once per card
+            return
+        prompt.refused.add(user_id)
         from gateway.approval_actor import refusal_text
         await self.send(prompt.chat_id, refusal_text(requester), reply_to=prompt.message_id)
 
@@ -195,7 +216,7 @@ class ReactionsMixin:
         requester = approval_refusal(prompt.session_key, user_id, extra=self.config.extra,
                                      request_id=prompt.ref or None, choice=choice)
         if requester:
-            return await self._refused(prompt, requester)
+            return await self._refused(prompt, requester, user_id)
         count = resolve_gateway_approval_card(prompt.session_key, choice, prompt.ref or None,
                                               actor_id=user_id, extra=self.config.extra)
         if count:
@@ -209,7 +230,7 @@ class ReactionsMixin:
         from gateway.approval_actor import clarify_refusal
         requester = clarify_refusal(prompt.ref, user_id, extra=self.config.extra)
         if requester:
-            return await self._refused(prompt, requester)
+            return await self._refused(prompt, requester, user_id)
         resolved = resolve_gateway_clarify(prompt.ref, choice)
         await self._finish(prompt, f"Answered by {name}: {choice}" if resolved else "This question has expired.")
 
@@ -218,7 +239,7 @@ class ReactionsMixin:
         from gateway.approval_actor import slash_confirm_refusal
         requester = slash_confirm_refusal(prompt.session_key, prompt.ref, user_id, extra=self.config.extra)
         if requester:
-            return await self._refused(prompt, requester)
+            return await self._refused(prompt, requester, user_id)
         await self._finish(prompt, None)  # closes the card before the (slow) command runs
         result = await resolve(prompt.session_key, prompt.ref, choice)
         if result:
