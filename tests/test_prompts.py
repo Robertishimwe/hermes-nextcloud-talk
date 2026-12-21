@@ -1,6 +1,7 @@
 """Reactions: the working indicator, and approvals, clarify and confirmations answered by tapping."""
 from harness import *  # noqa: F401,F403  (installs the sandbox first)
 from harness import Harness
+import time
 from gateway.platforms.base import ExecApprovalPrompt, MessageEvent, ProcessingOutcome
 
 EYES, CHECK, CROSS = "\U0001f440", "\u2705", "\u274c"
@@ -26,12 +27,12 @@ class PromptTests(Harness):
     async def ready(self, **extra):
         adapter = await self.connected(**extra)
         self.authorized = True
+        self.auth_calls = []
 
-        async def verdict(_adapter, source):
+        def verdict(user_id, chat_type=None, chat_id=None, **_):
+            self.auth_calls.append((user_id, chat_type, chat_id))
             return self.authorized
-        patcher = patch.object(sys.modules["nc_hardening.prompts"], "_sender_may_use_bot", verdict, create=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        adapter.set_authorization_check(verdict)
         return adapter
 
     def event(self, adapter, mid="321"):
@@ -175,6 +176,29 @@ class PromptTests(Harness):
             resolve.assert_not_called()
             await self.react(adapter, "456", DOWN, nonce="g" * 64)
         self.assertEqual(resolve.call_args.args[1], "deny")
+
+    async def test_reactor_checked_with_the_gateway_allowlist_and_fails_closed(self):
+        for verdict in (None, "yes"):  # no check registered, or a non-boolean answer
+            with self.subTest(verdict=verdict):
+                adapter = await self.ready()
+                adapter.set_authorization_check(None if verdict is None else (lambda *a, **k: verdict))
+                await adapter._send_exec_approval_prompt(card())
+                with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as resolve:
+                    await self.react(adapter, "456", UP)
+                resolve.assert_not_called()
+        adapter = await self.ready()
+        await adapter._send_exec_approval_prompt(card())
+        with patch("approval.gate.resolve_gateway_approval_card", return_value=1) as resolve, \
+             patch("gateway.approval_actor.approval_refusal", return_value=None):
+            await self.react(adapter, "456", UP)
+        self.assertEqual(resolve.call_count, 1)
+        self.assertEqual(self.auth_calls, [("human", "group", "test-room")])
+
+    async def test_card_listens_beyond_a_short_approval_timeout(self):
+        adapter = await self.ready()
+        await adapter._send_exec_approval_prompt(card())
+        prompt = next(iter(adapter._prompts.values()))
+        self.assertGreaterEqual(prompt.expires_at - time.monotonic(), 23 * 3600)
 
     async def test_expired_card_says_so_and_stops_listening(self):
         adapter = await self.ready()

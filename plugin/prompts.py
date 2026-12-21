@@ -13,12 +13,6 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-try:
-    from gateway.platforms.helpers import _sender_may_use_bot
-except ImportError:  # private Hermes helper; if it moves, nobody may answer by reaction
-    async def _sender_may_use_bot(adapter, source):
-        return False
-
 from gateway.platforms.base import SendResult
 
 from .protocol import positive_id, room_token
@@ -32,6 +26,9 @@ APPROVAL_LEGEND = {"once": "run it once", "session": "allow for this session",
 CONFIRM_EMOJI = {"once": "\U0001f44d", "always": "\u267e\ufe0f", "cancel": "\U0001f44e"}
 KEYCAPS = [f"{n}\ufe0f\u20e3" for n in range(1, 10)] + ["\U0001f51f"]
 PROMPT_LIMIT = 256
+# How long a card listens for reactions. Hermes decides whether an answer is still valid
+# (a late tap gets "expired"), so this only bounds memory; it is not the approval timeout.
+CARD_TTL = 24 * 3600
 
 
 def emoji_key(emoji):
@@ -94,7 +91,7 @@ class ReactionsMixin:
             await self._add_reaction(chat_id, event.message_id, EYES)
 
     # -- prompt cards ----------------------------------------------------------
-    async def _send_card(self, kind, chat_id, text, session_key, ref, choices, metadata=None, ttl=3600):
+    async def _send_card(self, kind, chat_id, text, session_key, ref, choices, metadata=None, ttl=CARD_TTL):
         """Post ``text`` and seed one reaction per choice (emoji -> answer)."""
         result = await self.send(chat_id, text, metadata=metadata)
         if result.success and not result.message_id and self._reactions_on and self._files is not None:
@@ -117,19 +114,13 @@ class ReactionsMixin:
         return result
 
     async def _send_exec_approval_prompt(self, prompt):
-        try:
-            from gateway.platforms.base_exec_approval import approval_timeout_seconds
-            timeout = approval_timeout_seconds()
-        except ImportError:
-            timeout = 300
         choices = [c for c in prompt.choices if c in APPROVAL_EMOJI]
         legend = "\n".join(f"{APPROVAL_EMOJI[c]} {APPROVAL_LEGEND[c]}" for c in choices)
         typed = ("\n\nOr type /approve, /approve session, /approve always or /deny."
                  if "once" in choices else "\n\nOr type /deny.")
         text = f"{prompt.text}\n\nReact to answer:\n{legend}{typed}"
         return await self._send_card("approval", prompt.chat_id, text, prompt.session_key, prompt.request_id or "",
-                                     {APPROVAL_EMOJI[c]: c for c in choices}, prompt.metadata,
-                                     ttl=timeout + 60)
+                                     {APPROVAL_EMOJI[c]: c for c in choices}, prompt.metadata)
 
     async def send_clarify(self, chat_id, question, choices, clarify_id, session_key, metadata=None):
         if not choices or len(choices) > len(KEYCAPS) or not self._reactions_on:
@@ -165,7 +156,7 @@ class ReactionsMixin:
     async def _answer(self, prompt, answer, user_id, name):
         try:
             source = await self._source(prompt.chat_id, user_id, name, False)
-            if not await _sender_may_use_bot(self, source) or prompt.resolved:
+            if not self._may_answer(source) or prompt.resolved:
                 return
             if time.monotonic() > prompt.expires_at:
                 self._close(prompt)
@@ -175,6 +166,13 @@ class ReactionsMixin:
             await handler(prompt, answer, user_id, name)
         except Exception:
             logger.warning("[nextcloud-talk] Reaction answer failed")
+
+    def _may_answer(self, source):
+        """The gateway's allowlist verdict, the same check Hermes uses for button taps.
+
+        Fails closed: no check registered, or an unknown verdict, means no answer."""
+        verdict = self._is_sender_authorized(source.user_id, source.chat_type, source.chat_id)
+        return verdict is True
 
     def _close(self, prompt):
         prompt.resolved = True
