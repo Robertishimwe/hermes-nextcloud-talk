@@ -29,6 +29,9 @@ os.environ.update({"HOME": SANDBOX.name, "HERMES_HOME": SANDBOX.name,
                    "HERMES_GATEWAY_LOCK_DIR": str(Path(SANDBOX.name) / "locks"),
                    "PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/local/bin:/usr/bin:/bin"})
 sys.dont_write_bytecode = True
+# Temporary files (voice conversions, caches) stay inside the sandbox too.
+tempfile.tempdir = str(Path(SANDBOX.name) / "tmp")
+Path(tempfile.tempdir).mkdir()
 
 
 # Fail closed if a regression ever attempts non-loopback networking.
@@ -135,6 +138,7 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.dav_chunked = False
         self.context = {}
         self.posted = []  # what the fake chat lists for the helper, as Talk would
+        self.chat_limits = []
         self.search_hrefs = []
         self.search_status = 207
         self.put_status = 201
@@ -245,9 +249,10 @@ class Harness(unittest.IsolatedAsyncioTestCase):
                 return web.Response(status=self.mkcol_status)
             if request.method == "PUT":
                 body = await request.read()
-                if self.put_status in (201, 204):
+                status = self.put_status.pop(0) if isinstance(self.put_status, list) else self.put_status
+                if status in (201, 204):
                     self.dav[path] = body
-                return web.Response(status=self.put_status)
+                return web.Response(status=status)
             if request.method == "DELETE":
                 self.dav.pop(path, None)
                 return web.Response(status=204)
@@ -277,7 +282,9 @@ class Harness(unittest.IsolatedAsyncioTestCase):
 
         async def chat(request):
             helper_auth(request)
-            return web.json_response(ocs(self.posted[-30:][::-1]))
+            limit = int(request.query.get("limit", "30"))
+            self.chat_limits.append(limit)
+            return web.json_response(ocs(self.posted[-limit:][::-1]))
         app.router.add_get("/ocs/v2.php/apps/spreed/api/v1/chat/{room}", chat)
         app.router.add_route("SEARCH", "/remote.php/dav/", search)
         app.router.add_route("*", "/remote.php/dav/files/{user}/{path:.*}", dav)

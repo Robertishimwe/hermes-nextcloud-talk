@@ -272,8 +272,6 @@ class MediaTests(Harness):
         for index, item in enumerate(bad):
             response = await self.deliver(adapter, share_payload([item], mid=str(950 + index)), nonce=str(index) * 64)
             self.assertEqual(response.status, 400, item)
-        many = [file_param(file_id=str(i + 1)) for i in range(11)]
-        self.assertEqual((await self.deliver(adapter, share_payload(many, mid="960"), nonce="m" * 64)).status, 400)
         handoff.assert_not_awaited()
 
     async def test_redelivery_of_a_share_is_admitted_once(self):

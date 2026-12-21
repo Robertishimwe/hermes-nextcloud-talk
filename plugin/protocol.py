@@ -39,6 +39,28 @@ def origin(url):
     return parts.scheme.lower(), (parts.hostname or "").lower(), port, parts.path.rstrip("/")
 
 
+_PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_-]{1,64})\}")
+_MENTIONS = {"user", "guest", "call", "user-group", "group", "email", "circle", "team", "federated_user"}
+
+
+def render(message, parameters):
+    """Message text with mentions as @name; file placeholders removed (files travel separately)."""
+    params = parameters if isinstance(parameters, dict) else {}
+
+    def replace(match):
+        value = params.get(match.group(1))
+        if not isinstance(value, dict):
+            return match.group(0)
+        if value.get("type") == "file":
+            return ""
+        name = value.get("name")
+        if not isinstance(name, str) or not name:
+            name = str(value.get("id") or match.group(1))
+        return "@" + name if value.get("type") in _MENTIONS else name
+
+    return _PLACEHOLDER.sub(replace, message).strip()
+
+
 def ocs_envelope(payload):
     """The ``data`` of an OCS v1/v2 success envelope, whatever its type.
     Success is the OCS status code, never HTTP success alone."""

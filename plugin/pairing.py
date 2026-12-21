@@ -44,6 +44,7 @@ class PairingMixin:
 
     def _init_pairing(self):
         self._holds = {}
+        self._closing = False  # set by the adapter's cleanup: holds then never flush
 
     def _hold_start(self, key):
         """A captionless attachment is downloading; texts that follow wait for it."""
@@ -54,7 +55,7 @@ class PairingMixin:
     def _hold_done(self, key, event, source=None, message_id=None):
         """The download finished (event) or failed (None)."""
         hold = self._holds.get(key)
-        if hold is None:
+        if hold is None or self._closing:
             return
         hold.downloads -= 1
         if source is not None:
@@ -82,7 +83,8 @@ class PairingMixin:
         if hold is None:
             return False
         if text.startswith("/"):
-            # A command is not a caption; let the attachment go first, alone.
+            # A command is not a caption. The attachment is released alone, in its
+            # own task, so it is not guaranteed to reach the agent before the command.
             self._hold_cancel_timer(hold)
             if not hold.downloads:
                 self._spawn_flush(key)
@@ -100,6 +102,8 @@ class PairingMixin:
 
     def _hold_arm_timer(self, key, hold):
         self._hold_cancel_timer(hold)
+        if self._closing:
+            return
 
         async def expire():
             await asyncio.sleep(self.PAIR_WINDOW)
@@ -109,7 +113,8 @@ class PairingMixin:
         hold.timer = self._track(asyncio.create_task(expire()))
 
     def _spawn_flush(self, key):
-        self._track(asyncio.create_task(self._hold_flush(key)))
+        if not self._closing:
+            self._track(asyncio.create_task(self._hold_flush(key)))
 
     def _track(self, task):
         self._media_tasks.add(task)
@@ -141,3 +146,6 @@ class PairingMixin:
             raise
         except Exception:
             logger.warning("[nextcloud-talk] Message with attachments could not be admitted")
+            return
+        if getattr(event, "_gateway_accepted", None) is False:
+            logger.warning("[nextcloud-talk] Gateway refused a held attachment")

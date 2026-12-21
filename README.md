@@ -104,7 +104,7 @@ The commands below use `occ`; on Nextcloud AIO that is
 | `NC_TALK_ALLOW_ALL_USERS` | `false` | Let anyone in the bot's conversations use the agent. |
 | `NC_TALK_WEBHOOK_HOST`, `_PORT`, `_PATH` | `0.0.0.0`, `8788`, `/nextcloud-talk-webhook` | Listener. |
 | `NC_TALK_UPLOAD_FOLDER` | `Talk/Hermes` | Helper folder for files the agent sends. |
-| `NC_TALK_MAX_ATTACHMENT_MB` | `25` | Largest file in either direction. |
+| `NC_TALK_MAX_ATTACHMENT_MB` | `25` | Largest file in either direction, 1 to 100. |
 | `NC_TALK_REACTIONS` | `true` | Working indicator and reaction answers. |
 | `NC_TALK_IGNORE_BOTS` | `true` | Ignore messages from other bots. |
 | `NC_TALK_HOME_ROOM` | | Conversation token where scheduled jobs deliver by default. |

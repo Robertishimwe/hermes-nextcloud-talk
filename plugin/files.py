@@ -57,14 +57,12 @@ def file_parameter(value):
 
 
 def file_parameters(parameters):
-    """All file parameters of a message, in a stable order."""
+    """All file parameters of a message, in a stable order. Callers download at
+    most MAX_FILES_PER_MESSAGE of them."""
     if not isinstance(parameters, dict):
         return []
-    files = [file_parameter(value) for _, value in sorted(parameters.items())
-             if isinstance(value, dict) and value.get("type") == "file"]
-    if len(files) > MAX_FILES_PER_MESSAGE:
-        raise ValueError("Too many files")
-    return files
+    return [file_parameter(value) for _, value in sorted(parameters.items())
+            if isinstance(value, dict) and value.get("type") == "file"]
 
 
 def clean_relative_path(path):
@@ -111,12 +109,13 @@ class HelperFiles:
     async def _read(self, response, limit):
         if response.content_length is not None and response.content_length > limit:
             raise TooLarge("too large")
-        data = bytearray()
+        chunks, size = [], 0
         async for chunk in response.content.iter_chunked(65536):
-            data.extend(chunk)
-            if len(data) > limit:
+            size += len(chunk)
+            if size > limit:
                 raise TooLarge("too large")
-        return bytes(data)
+            chunks.append(chunk)
+        return b"".join(chunks)  # one allocation; no growing buffer plus bytes() copy
 
     # -- download ------------------------------------------------------------
     async def _context_message(self, room, message_id):
@@ -136,7 +135,7 @@ class HelperFiles:
     async def find_by_reference(self, room, reference, attempts=3):
         """Id of the bot message posted with ``reference`` in ``room``, or None."""
         url = (f"{self._adapter._base_url}/ocs/v2.php/apps/spreed/api/v1/chat/{quote(room, safe='')}"
-               "?lookIntoFuture=0&limit=30&setReadMarker=0&format=json")
+               "?lookIntoFuture=0&limit=5&setReadMarker=0&format=json")
         for attempt in range(attempts):
             try:
                 async with self._session().get(url, headers=self._ocs_headers(), allow_redirects=False,
@@ -146,7 +145,7 @@ class HelperFiles:
                         for message in messages if isinstance(messages, list) else []:
                             if (isinstance(message, dict) and message.get("referenceId") == reference
                                     and message.get("actorType") == "bots"):
-                                return str(positive_id(message.get("id")))
+                                return positive_id(message.get("id"))
             except (*_NETWORK_ERRORS, ValueError, UnicodeError, RecursionError):
                 pass
             if attempt + 1 < attempts:
@@ -154,7 +153,7 @@ class HelperFiles:
         return None
 
     async def message_files(self, room, message_id):
-        """(caption, files) of a file share as the helper sees it.
+        """(message, parameters, files) of a file share as the helper sees it.
 
         Talk renders the webhook without a viewer, and that rendering can lose
         the file ("shared a file which is no longer available"). The helper's
@@ -162,12 +161,13 @@ class HelperFiles:
         try:
             message = await self._context_message(room, message_id)
             if message is None:
-                return "", []
-            files = file_parameters(message.get("messageParameters"))
+                return "", {}, []
+            parameters = message.get("messageParameters")
+            files = file_parameters(parameters)
         except (*_NETWORK_ERRORS, ValueError, UnicodeError, RecursionError):
-            return "", []
-        caption = message.get("message") if isinstance(message.get("message"), str) else ""
-        return caption.replace("{file}", "").strip(), files
+            return "", {}, []
+        text = message.get("message") if isinstance(message.get("message"), str) else ""
+        return text, parameters, files
 
     async def _path_from_chat(self, room, message_id, file_id):
         """Where the helper sees the file, from the message itself (room-scoped)."""
@@ -193,7 +193,8 @@ class HelperFiles:
             if response.status != 207:
                 return None
             root = parse_xml(await self._read(response, 1024 * 1024))
-        prefix = urlsplit(self._adapter._base_url).path.rstrip("/") + self._dav_root + "/"
+        # Hrefs may or may not quote the user name ("hermes@example.com"), so compare unquoted.
+        prefix = unquote(urlsplit(self._adapter._base_url).path.rstrip("/") + self._dav_root + "/")
         for href in root.iter("{DAV:}href"):
             value = unquote((href.text or "").strip())
             if value.startswith(prefix):
@@ -246,29 +247,35 @@ class HelperFiles:
         except Exception:
             pass
 
+    async def _put(self, rel, local_path):
+        """Stream the file to WebDAV (never read whole into memory); the HTTP status."""
+        with open(local_path, "rb") as handle:
+            async with self._session().put(self._dav_url(rel), data=handle, allow_redirects=False,
+                                           timeout=TRANSFER_TIMEOUT, headers=self._headers(
+                                               **{"Content-Type": "application/octet-stream"})) as response:
+                return response.status
+
     async def upload_and_share(self, room, local_path, *, name=None, caption=None, reply_to=None, voice=False):
         """Upload a local file and post it into the room. Returns the share id or None."""
-        def read():
-            with open(local_path, "rb") as handle:
-                return handle.read(self.max_bytes + 1)
-
         if not os.path.isfile(local_path):
             raise TransferError("not a regular file")
-        data = await asyncio.to_thread(read)
-        if not data:
+        size = os.path.getsize(local_path)
+        if not size:
             raise TransferError("empty file")
-        if len(data) > self.max_bytes:
+        if size > self.max_bytes:
             raise TooLarge("too large")
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
         file_name = f"{stamp}-{secrets.token_hex(3)}-{safe_filename(name or os.path.basename(local_path))}"
         rel = f"{self.upload_folder}/{file_name}" if self.upload_folder else file_name
         try:
             await self._ensure_folder()
-            async with self._session().put(self._dav_url(rel), data=data, allow_redirects=False,
-                                           timeout=TRANSFER_TIMEOUT, headers=self._headers(
-                                               **{"Content-Type": "application/octet-stream"})) as response:
-                if response.status not in {201, 204}:
-                    raise TransferError(f"upload HTTP {response.status}")
+            status = await self._put(rel, local_path)
+            if status in {404, 409} and self.upload_folder:  # the folder was removed since
+                self._folder_ready = False
+                await self._ensure_folder()
+                status = await self._put(rel, local_path)
+            if status not in {201, 204}:
+                raise TransferError(f"upload HTTP {status}")
         except _NETWORK_ERRORS as exc:
             raise TransferError("upload failed") from exc
 

@@ -22,10 +22,10 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 
 from .files import HelperFiles, file_parameters
-from .media import MediaSendMixin, build_media_event, render
+from .media import MediaSendMixin, build_media_event, shared_files
 from .pairing import PairingMixin
 from .prompts import ReactionsMixin
-from .protocol import ocs_data, origin, positive_id, published_age, read_ocs, room_token
+from .protocol import ocs_data, origin, positive_id, published_age, read_ocs, render, room_token
 from .settings import boolean, setting
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
     MAX_INFLIGHT = 128
     MAX_BODY_BYTES = 1024 * 1024
     ROOM_CACHE_TTL = 900
+    ROOM_UNSEEN_TTL = 60  # 403/404 for one room
     ROOM_CACHE_LIMIT = 1024
     LOOKUP_BACKOFF = 30
     LOOKUP_BACKOFF_MAX = 300
@@ -109,6 +110,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
         self._pending_nonces = set()
         self._pending_events = set()
         self._room_type_cache = _TTLCache(self.ROOM_CACHE_LIMIT, self.ROOM_CACHE_TTL)
+        self._rooms_unseen = _TTLCache(self.ROOM_CACHE_LIMIT, self.ROOM_UNSEEN_TTL)
         self._lookup_lock = asyncio.Lock()
         self._lookup_retry_at = 0.0
         self._lookup_failures = 0
@@ -121,8 +123,8 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
         self._lifecycle_lock = asyncio.Lock()
         self._helper_actor = f"users/{self._api_user}" if self._api_user else None
         max_mb = int(setting(extra, "max_attachment_mb", 25))
-        if not 1 <= max_mb <= 1024:
-            raise ValueError("max_attachment_mb must be between 1 and 1024")
+        if not 1 <= max_mb <= 100:
+            raise ValueError("max_attachment_mb must be between 1 and 100")
         self._files = None
         if self._api_user and self._api_pass:
             self._files = HelperFiles(self, self._api_user, self._api_pass, max_bytes=max_mb * 1024 * 1024,
@@ -285,17 +287,15 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
             self._media_tasks.add(task)
             task.add_done_callback(self._media_tasks.discard)
             return web.Response(status=200)
-        if (room, uid) in self._holds:
-            source = await self._source(room, uid, name, is_bot)
-            if self._hold_take_text((room, uid), mid, source, text):
-                self._seen_nonces.put(nonce)
-                self._seen_events.put(key)
-                return web.Response(status=200)
         self._pending_nonces.add(nonce)
         self._pending_events.add(key)
         event = None
         try:
             source = await self._source(room, uid, name, is_bot)
+            if self._hold_take_text((room, uid), mid, source, text):
+                self._seen_nonces.put(nonce)
+                self._seen_events.put(key)
+                return web.Response(status=200)
             # Native admission refuses adapter metadata on this platform.
             event = MessageEvent(text=text, message_type=MessageType.TEXT,
                                  source=source, message_id=mid)
@@ -337,7 +337,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
         try:
             async with self._media_slots:
                 if not files:
-                    text, files = (await self._files.message_files(room, mid)) if self._files else ("", [])
+                    text, files = (await shared_files(self._files, room, mid)) if self._files else ("", [])
                     if not files:
                         logger.warning("[nextcloud-talk] File share without a readable file; ignored")
                         return
@@ -366,7 +366,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
 
     async def _get_room_type(self, room):
         room = room_token(room)
-        cached = self._room_type_cache.get(room)
+        cached = self._room_type_cache.get(room) or self._rooms_unseen.get(room)
         if cached is not None:
             return cached
         if not (self._files and self._session and not self._session.closed):
@@ -374,7 +374,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
         # Serialize lookups so bursts do not defeat global credential-failure
         # backoff; a second room must not immediately repeat a 401/timeout.
         async with self._lookup_lock:
-            cached = self._room_type_cache.get(room)
+            cached = self._room_type_cache.get(room) or self._rooms_unseen.get(room)
             if cached is not None:
                 return cached
             if time.monotonic() < self._lookup_retry_at:
@@ -383,6 +383,11 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
                 url = f"{self._base_url}/ocs/v2.php/apps/spreed/api/v4/room/{quote(room, safe='')}"
                 async with self._session.get(url, headers=self._files._ocs_headers(),
                                              timeout=self._lookup_timeout, allow_redirects=False) as response:
+                    if response.status in {403, 404}:
+                        # About this room only (helper not a member, room gone): no global backoff.
+                        self._rooms_unseen.put(room, 2)
+                        logger.info("[nextcloud-talk] Room metadata not visible to the helper; using group")
+                        return 2
                     if response.status != 200:
                         raise ValueError("Room lookup refused")
                     room_type = ocs_data(await read_ocs(response, self.MAX_BODY_BYTES)).get("type")
@@ -403,6 +408,7 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
         async with self._lifecycle_lock:
             if self._running:
                 return True
+            self._closing = False
             try:
                 parsed = urlsplit(self._base_url)
                 valid = (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
@@ -453,10 +459,11 @@ class NextcloudTalkAdapter(PairingMixin, ReactionsMixin, MediaSendMixin, BasePla
                 return False
 
     async def _cleanup(self):
-        pending = [task for task in (*self._media_tasks, *self._prompt_tasks) if not task.done()]
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        self._closing = True  # no hold may flush or re-arm from here on (see pairing.py)
+        while pending := [task for task in (*self._media_tasks, *self._prompt_tasks) if not task.done()]:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         self._holds.clear()
         runner, session = self._runner, self._session
         self._runner = self._site = self._session = None

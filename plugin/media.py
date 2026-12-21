@@ -3,21 +3,19 @@ native send_* methods, both through the helper account (see files.py)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
-import re
 import shutil
 import tempfile
 
 from gateway.platforms.base import MessageEvent, MessageType, SendResult
 
-from .files import TooLarge, TransferError, Unconfirmed, safe_filename
-from .protocol import positive_id, room_token
+from .files import MAX_FILES_PER_MESSAGE, TooLarge, TransferError, Unconfirmed, safe_filename
+from .protocol import positive_id, render, room_token
 
 logger = logging.getLogger(__name__)
 
-_PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_-]{1,64})\}")
-_MENTIONS = {"user", "guest", "call", "user-group", "group", "email", "circle", "team", "federated_user"}
 _KIND_TO_TYPE = {"image": MessageType.PHOTO, "video": MessageType.VIDEO, "audio": MessageType.AUDIO}
 _TEXT_EXTS = {".txt", ".md", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", ".yml", ".toml", ".ini",
               ".py", ".js", ".ts", ".sh", ".sql", ".html", ".css", ".rs", ".go", ".java", ".c", ".h"}
@@ -25,6 +23,10 @@ INLINE_TEXT_LIMIT = 100 * 1024
 VOICE_PREFIX = "Talk recording from "
 # Talk drops the voice-message type for anything but these (Share/Listener.php).
 _TALK_VOICE_EXTS = {".mp3", ".wav"}
+# ffmpeg demuxer per input extension; anything else is sent unconverted.
+_DEMUXERS = {".ogg": "ogg", ".oga": "ogg", ".opus": "ogg", ".m4a": "mov", ".mp4": "mov", ".aac": "aac",
+             ".webm": "matroska", ".mka": "matroska", ".flac": "flac", ".amr": "amr", ".caf": "caf",
+             ".aif": "aiff", ".aiff": "aiff"}
 _TRANSCODE_TIMEOUT = 60
 
 
@@ -32,24 +34,32 @@ async def talk_voice_file(path):
     """(path to share, temp dir to remove or None, still a voice message?).
 
     Talk shows a voice message only for MP3 or WAV. Other audio (Hermes' TTS often
-    makes Opus/OGG) is converted to MP3 with ffmpeg; without ffmpeg it goes out as
-    an ordinary audio file."""
-    if os.path.splitext(path)[1].lower() in _TALK_VOICE_EXTS:
+    makes Opus/OGG) is converted to MP3 with ffmpeg; without ffmpeg, or for anything
+    but a local file of a known audio type, it goes out as an ordinary audio file."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _TALK_VOICE_EXTS:
         return path, None, True
     ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
+    demuxer = _DEMUXERS.get(ext)
+    if not ffmpeg or not demuxer or not os.path.isfile(path):
         return path, None, False
     tmp = tempfile.mkdtemp(prefix="nctalk-voice-")
     out = os.path.join(tmp, os.path.splitext(os.path.basename(path))[0] + ".mp3")
-    proc = await asyncio.create_subprocess_exec(
-        ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-i", path, "-vn", "-c:a", "libmp3lame", "-b:a", "64k", out,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    proc, code = None, -1
     try:
-        code = await asyncio.wait_for(proc.wait(), _TRANSCODE_TIMEOUT)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-f", demuxer,
+                "-i", "file:" + os.path.abspath(path), "-vn", "-c:a", "libmp3lame", "-b:a", "64k", out,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            code = await asyncio.wait_for(proc.wait(), _TRANSCODE_TIMEOUT)
+        finally:
+            await _reap(proc)
+    except (OSError, asyncio.TimeoutError):
         code = -1
+    except BaseException:  # cancelled: leave nothing behind
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     if code != 0 or not os.path.exists(out):
         shutil.rmtree(tmp, ignore_errors=True)
         logger.warning("[nextcloud-talk] Voice note could not be converted to MP3; sending it as audio")
@@ -57,26 +67,24 @@ async def talk_voice_file(path):
     return out, tmp, True
 
 
-def render(message, parameters):
-    """Message text with mentions as @name; file placeholders removed (files travel separately)."""
-    params = parameters if isinstance(parameters, dict) else {}
-
-    def replace(match):
-        value = params.get(match.group(1))
-        if not isinstance(value, dict):
-            return match.group(0)
-        if value.get("type") == "file":
-            return ""
-        name = value.get("name")
-        if not isinstance(name, str) or not name:
-            name = str(value.get("id") or match.group(1))
-        return "@" + name if value.get("type") in _MENTIONS else name
-
-    return _PLACEHOLDER.sub(replace, message).strip()
+async def _reap(proc):
+    """Kill ffmpeg if it still runs and wait for it, so no process outlives the call."""
+    if proc is None or proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    await asyncio.shield(proc.wait())
 
 
 def _limit_mb(files):
     return files.max_bytes // (1024 * 1024)
+
+
+async def shared_files(helper, room, message_id):
+    """(caption, files) of a file share as the helper sees it; the caption is
+    rendered exactly like webhook text."""
+    message, parameters, files = await helper.message_files(room, message_id)
+    return render(message, parameters), files
 
 
 async def build_media_event(adapter, source, room, message_id, text, files):
@@ -87,6 +95,11 @@ async def build_media_event(adapter, source, room, message_id, text, files):
     notes = []
     inlined = []
     helper = adapter._files
+    skipped = len(files) - MAX_FILES_PER_MESSAGE
+    if skipped > 0:
+        logger.info("[nextcloud-talk] %d attachment(s) over the per-message limit not downloaded", skipped)
+        files = files[:MAX_FILES_PER_MESSAGE]
+        notes.append(f"[{skipped} more attachments were not downloaded]")
     for file in files:
         name = safe_filename(file["name"], "attachment")
         if helper is None:
